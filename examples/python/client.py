@@ -10,6 +10,8 @@ from stellar_sdk import Keypair, Network, scval
 from stellar_sdk.address import Address
 from stellar_sdk.contract import ContractClient
 
+import utils.transport
+import utils.session
 I128_MIN = -(2**127)
 I128_MAX = 2**127 - 1
 
