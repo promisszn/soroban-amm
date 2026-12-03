@@ -48,18 +48,35 @@ export const resolvers = {
         throw error;
       }
     },
-    positions: (_: unknown, { owner }: { owner?: string }, context?: GraphQLContext) =>
-      activeIndexer(context).getPositions(owner),
+    positions: (
+      _: unknown,
+      { owner, limit }: { owner?: string; limit?: number },
+      context?: GraphQLContext,
+    ) => {
+      if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
+        throw new GraphQLError("limit must be a positive integer", {
+          extensions: { code: "BAD_USER_INPUT" },
+        });
+      }
+      return activeIndexer(context).getPositions(owner, limit);
+    },
     priceHistory: (
       _: unknown,
-      { poolId, from, to }: { poolId: string; from?: number; to?: number },
+      { poolId, from, to, limit }: { poolId: string; from?: number; to?: number; limit?: number },
       context?: GraphQLContext,
-    ) =>
-      activeIndexer(context).getPriceHistory(
+    ) => {
+      if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
+        throw new GraphQLError("limit must be a positive integer", {
+          extensions: { code: "BAD_USER_INPUT" },
+        });
+      }
+      return activeIndexer(context).getPriceHistory(
         poolId,
         from === undefined ? undefined : asSeconds(from),
         to === undefined ? undefined : asSeconds(to),
-      ),
+        limit,
+      );
+    },
     twal: (
       _: unknown,
       { poolId, windowSeconds }: { poolId: string; windowSeconds: number },

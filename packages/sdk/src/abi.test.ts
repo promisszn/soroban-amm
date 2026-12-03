@@ -95,6 +95,7 @@ function decoderMethodBody(source: string, methodName: string): string {
 const STRUCT_DECODERS = [
   { file: "./AmmPool.ts", method: "decodeInfo", contract: "amm", struct: "PoolInfo" },
   { file: "./AmmPool.ts", method: "simulateSwap", contract: "amm", struct: "SwapSimulation" },
+  { file: "./AmmPool.ts", method: "decodeCircuitBreakerConfig", contract: "amm", struct: "CircuitBreakerConfig" },
   { file: "./cl.ts", method: "getPoolState", contract: "concentrated_liquidity", struct: "PoolState" },
   { file: "./cl.ts", method: "getPosition", contract: "concentrated_liquidity", struct: "Position" },
   { file: "./cl.ts", method: "estimatePriceImpact", contract: "concentrated_liquidity", struct: "PriceImpactEstimate" },
@@ -162,6 +163,7 @@ const config = {
   contractId: CONTRACT_ID,
 };
 
+const amm = new AmmPool(config);
 const cl = new ConcentratedLiquidityClient(config);
 const router = new RouterClient(config);
 const token = new TokenClient(config);
@@ -335,6 +337,126 @@ describe("parameter builders match the generated contract ABI fixture", () => {
       contract: "factory",
       entrypoint: "create_pool_with_fee_bps",
       args: factory.createPoolWithFeeBpsParams(ALICE, TOKEN_A, TOKEN_B, 30n),
+    },
+    {
+      label: "amm.pauseParams",
+      contract: "amm",
+      entrypoint: "pause",
+      args: amm.pauseParams(),
+    },
+    {
+      label: "amm.unpauseParams",
+      contract: "amm",
+      entrypoint: "unpause",
+      args: amm.unpauseParams(),
+    },
+    {
+      label: "amm.updateFeeParams",
+      contract: "amm",
+      entrypoint: "update_fee",
+      args: amm.updateFeeParams(25n),
+    },
+    {
+      label: "amm.updateFlashLoanFeeParams",
+      contract: "amm",
+      entrypoint: "update_flash_loan_fee",
+      args: amm.updateFlashLoanFeeParams(9n),
+    },
+    {
+      label: "amm.setProtocolFeeParams",
+      contract: "amm",
+      entrypoint: "set_protocol_fee",
+      args: amm.setProtocolFeeParams(ALICE, BOB, 5n),
+    },
+    {
+      label: "amm.setLpRebateParams",
+      contract: "amm",
+      entrypoint: "set_lp_rebate",
+      args: amm.setLpRebateParams(ALICE, 100n),
+    },
+    {
+      label: "amm.setOracleParams (none)",
+      contract: "amm",
+      entrypoint: "set_oracle",
+      args: amm.setOracleParams(ALICE, null),
+    },
+    {
+      label: "amm.setOracleParams (some)",
+      contract: "amm",
+      entrypoint: "set_oracle",
+      args: amm.setOracleParams(ALICE, BOB),
+    },
+    {
+      label: "amm.setMaxOracleDeviationBpsParams",
+      contract: "amm",
+      entrypoint: "set_max_oracle_deviation_bps",
+      args: amm.setMaxOracleDeviationBpsParams(ALICE, 250n),
+    },
+    {
+      label: "amm.setLpLockerParams",
+      contract: "amm",
+      entrypoint: "set_lp_locker",
+      args: amm.setLpLockerParams(BOB),
+    },
+    {
+      label: "amm.proposeAdminParams",
+      contract: "amm",
+      entrypoint: "propose_admin",
+      args: amm.proposeAdminParams(ALICE, BOB),
+    },
+    {
+      label: "amm.acceptAdminParams",
+      contract: "amm",
+      entrypoint: "accept_admin",
+      args: amm.acceptAdminParams(BOB),
+    },
+    {
+      label: "amm.upgradeParams",
+      contract: "amm",
+      entrypoint: "upgrade",
+      args: amm.upgradeParams("aa".repeat(32)),
+    },
+    {
+      label: "amm.withdrawProtocolFeesParams",
+      contract: "amm",
+      entrypoint: "withdraw_protocol_fees",
+      args: amm.withdrawProtocolFeesParams(),
+    },
+    {
+      label: "amm.setCircuitBreakerConfigParams",
+      contract: "amm",
+      entrypoint: "set_circuit_breaker_config",
+      args: amm.setCircuitBreakerConfigParams(1_000n, 300n),
+    },
+    {
+      label: "amm.tripCircuitBreakerParams",
+      contract: "amm",
+      entrypoint: "trip_circuit_breaker",
+      args: amm.tripCircuitBreakerParams(),
+    },
+    {
+      label: "amm.tryCircuitBreakerRecoveryParams",
+      contract: "amm",
+      entrypoint: "try_circuit_breaker_recovery",
+      args: amm.tryCircuitBreakerRecoveryParams(),
+    },
+    {
+      label: "amm.swapFotParams (no referrer)",
+      contract: "amm",
+      entrypoint: "swap_fot",
+      args: amm.swapFotParams(ALICE, TOKEN_A, 1_000n, 900n, 950n, 1_700_000_000n),
+    },
+    {
+      label: "amm.swapFotParams (with referrer)",
+      contract: "amm",
+      entrypoint: "swap_fot",
+      args: amm.swapFotParams(ALICE, TOKEN_A, 1_000n, 900n, 950n, 1_700_000_000n, BOB),
+    },
+    {
+      label: "amm.addLiquidityFotParams",
+      contract: "amm",
+      entrypoint: "add_liquidity_fot",
+      args: amm.addLiquidityFotParams(ALICE, 1_000n, 2_000n, 950n, 1_900n, 1_000n, 1_700_000_000n),
     },
     {
       label: "oracle.listSourcesParams",

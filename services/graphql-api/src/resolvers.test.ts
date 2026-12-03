@@ -14,6 +14,7 @@ import { ApolloServer } from "@apollo/server";
 import { typeDefs } from "./schema.js";
 import { pubsub, resolvers } from "./resolvers.js";
 import { PoolIndexer } from "./indexer.js";
+import { asSeconds } from "./time.js";
 import type { AlertConfig } from "./indexer.js";
 import type { AnalyticsStore } from "./store/interface.js";
 
@@ -250,5 +251,38 @@ describe("poolEvent subscription", () => {
     await pubsub.publish("EVENT:ALL", event);
     assert.deepEqual(await next, { value: event, done: false });
     await iterator.return?.();
+  });
+
+  it("enforces limit and rejects non-positive limits on positions and priceHistory", async () => {
+    const idx = new PoolIndexer();
+    for (let i = 0; i < 4; i += 1) {
+      idx.upsertPosition({
+        id: `pos-${i}`,
+        poolId: "pool-a",
+        owner: "alice",
+        shares: 100,
+        valueUsd: null,
+      });
+      idx.recordPrice({
+        poolId: "pool-a",
+        timestamp: asSeconds(1000 + i),
+        price: 1 + i,
+        feeBps: 30,
+      });
+    }
+
+    assert.equal(resolvers.Query.positions(undefined, { owner: "alice", limit: 2 }, { indexer: idx }).length, 2);
+    assert.equal(
+      resolvers.Query.priceHistory(undefined, { poolId: "pool-a", from: 0, to: 2000, limit: 2 }, { indexer: idx }).length,
+      2,
+    );
+    assert.throws(
+      () => resolvers.Query.positions(undefined, { limit: 0 }, { indexer: idx }),
+      /positive integer/,
+    );
+    assert.throws(
+      () => resolvers.Query.priceHistory(undefined, { poolId: "pool-a", limit: -1 }, { indexer: idx }),
+      /positive integer/,
+    );
   });
 });

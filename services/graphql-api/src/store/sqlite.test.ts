@@ -89,4 +89,31 @@ describe("SqliteStore", () => {
     assert.equal((await store.getCursor("pool-1"))?.ledger, 12);
     await store.close();
   });
+
+  it("enforces SQL LIMIT on getPositions and getPriceHistory", async (t) => {
+    const location = await databasePath();
+    t.after(() => rm(location.directory, { recursive: true, force: true }));
+    const store = new SqliteStore(location.path);
+    for (let i = 0; i < 5; i += 1) {
+      await store.upsertPosition({
+        id: `pos-${i}`,
+        poolId: "pool-1",
+        owner: "alice",
+        shares: 10 + i,
+        valueUsd: null,
+      });
+      await store.recordPrice({
+        poolId: "pool-1",
+        timestamp: asSeconds(10 + i),
+        price: 1 + i * 0.1,
+        feeBps: 30,
+      });
+    }
+
+    assert.equal((await store.getPositions("alice", 2)).length, 2);
+    assert.equal((await store.getPositions(undefined, 3)).length, 3);
+    assert.equal((await store.getPriceHistory("pool-1", asSeconds(0), asSeconds(100), 2)).length, 2);
+    assert.equal((await store.getPriceHistory("pool-1", asSeconds(0), asSeconds(100), 0)).length, 1);
+    await store.close();
+  });
 });

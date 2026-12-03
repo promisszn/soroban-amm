@@ -13,6 +13,7 @@ import { Networks, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 
 import { AmmPool, AmmContractError, decodeError } from "./AmmPool.js";
 import { AmmErrors, AmmErrorNames } from "./types.js";
+import type { Signer } from "./internal/invoke.js";
 
 
 /** The `invokeContract` payload of the first operation of a built transaction. */
@@ -292,4 +293,89 @@ describe("AmmPool.simulateSwap", () => {
       expect(quote.amountOut).toBe(expected.amountOut);
     }
   );
+});
+
+const ADMIN = "GA5WUJ54Z23KILLCUOUNAKTPBVZWKMQVO4O6EQ5GHLAERIMLLHNCSKYH";
+const RECIPIENT = "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S";
+
+const dummySigner: Signer = {
+  publicKey: () => ADMIN,
+  signTransaction: (xdrStr) => xdrStr,
+};
+
+function mockSimErrorPool(errorCode: number): AmmPool {
+  const client = new AmmPool(poolConfig);
+  const server = (client as unknown as { server: Record<string, unknown> }).server;
+  server.getAccount = async () => ({
+    accountId: () => ADMIN,
+    sequenceNumber: () => "1",
+    incrementSequenceNumber: () => {},
+  });
+  server.simulateTransaction = async () => ({
+    error: `HostError: Error(Contract, #${errorCode})`,
+  });
+  return client;
+}
+
+describe("AmmPool read operations (fee info & circuit breaker)", () => {
+  it("getFeeInfo calls get_fee_info and returns bigint", async () => {
+    const { client, calls } = mockPool(() => nativeToScVal(30n, { type: "i128" }));
+    const fee = await client.getFeeInfo();
+    expect(fee).toBe(30n);
+    expect(calls[0].method).toBe("get_fee_info");
+    expect(calls[0].args).toHaveLength(0);
+  });
+
+  it("getCircuitBreakerConfig decodes CircuitBreakerConfig", async () => {
+    const { client, calls } = mockPool(() =>
+      xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("threshold_bps"), val: nativeToScVal(500n, { type: "i128" }) }),
+        new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("cooldown_secs"), val: nativeToScVal(300n, { type: "u64" }) }),
+        new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("triggered_at"), val: nativeToScVal(0n, { type: "u64" }) }),
+        new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("tripped"), val: nativeToScVal(false) }),
+      ])
+    );
+    const cfg = await client.getCircuitBreakerConfig();
+    expect(calls[0].method).toBe("get_circuit_breaker_config");
+    expect(cfg).toEqual({
+      thresholdBps: 500n,
+      cooldownSecs: 300n,
+      triggeredAt: 0n,
+      tripped: false,
+    });
+  });
+});
+
+describe("AmmPool admin, circuit breaker, and FoT error decoding", () => {
+  it.each<[string, (pool: AmmPool) => Promise<unknown>, number, string]>([
+    ["pause", (p) => p.pause(dummySigner), 7, "Unauthorized"],
+    ["unpause", (p) => p.unpause(dummySigner), 7, "Unauthorized"],
+    ["updateFee", (p) => p.updateFee(10_000n, dummySigner), 2, "InvalidFeeBps"],
+    ["updateFlashLoanFee", (p) => p.updateFlashLoanFee(10_000n, dummySigner), 2, "InvalidFeeBps"],
+    ["setProtocolFee", (p) => p.setProtocolFee(ADMIN, RECIPIENT, 50n, dummySigner), 7, "Unauthorized"],
+    ["setLpRebate", (p) => p.setLpRebate(ADMIN, 50n, dummySigner), 7, "Unauthorized"],
+    ["setOracle", (p) => p.setOracle(ADMIN, null, dummySigner), 7, "Unauthorized"],
+    ["setMaxOracleDeviationBps", (p) => p.setMaxOracleDeviationBps(ADMIN, 100n, dummySigner), 7, "Unauthorized"],
+    ["setLpLocker", (p) => p.setLpLocker(RECIPIENT, dummySigner), 7, "Unauthorized"],
+    ["proposeAdmin", (p) => p.proposeAdmin(ADMIN, RECIPIENT, dummySigner), 7, "Unauthorized"],
+    ["acceptAdmin", (p) => p.acceptAdmin(RECIPIENT, dummySigner), 12, "NoPendingAdmin"],
+    ["upgrade", (p) => p.upgrade("aa".repeat(32), dummySigner), 7, "Unauthorized"],
+    ["withdrawProtocolFees", (p) => p.withdrawProtocolFees(dummySigner), 7, "Unauthorized"],
+    ["setCircuitBreakerConfig", (p) => p.setCircuitBreakerConfig(500n, 60n, dummySigner), 7, "Unauthorized"],
+    ["tripCircuitBreaker", (p) => p.tripCircuitBreaker(dummySigner), 15, "CircuitBreaker"],
+    ["tryCircuitBreakerRecovery", (p) => p.tryCircuitBreakerRecovery(dummySigner), 15, "CircuitBreaker"],
+    ["swapFot", (p) => p.swapFot(ADMIN, SWAP_TOKEN_A, 100n, 90n, 95n, 9999999n, null, dummySigner), 16, "FotSlippage"],
+    ["addLiquidityFot", (p) => p.addLiquidityFot(ADMIN, 100n, 100n, 95n, 95n, 100n, 9999999n, dummySigner), 16, "FotSlippage"],
+  ])("%s decodes Error(Contract, #%i) as %s", async (_label, call, code, expectedName) => {
+    const client = mockSimErrorPool(code);
+    await expect(call(client)).rejects.toMatchObject({
+      code,
+      name: expectedName,
+    });
+    try {
+      await call(client);
+    } catch (err) {
+      expect(err).toBeInstanceOf(AmmContractError);
+    }
+  });
 });

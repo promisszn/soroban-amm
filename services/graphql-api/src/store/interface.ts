@@ -8,6 +8,21 @@
 
 import type { Seconds } from "../time.js";
 
+export const DEFAULT_POSITIONS_LIMIT = 100;
+export const MAX_POSITIONS_LIMIT = 1000;
+export const DEFAULT_PRICE_HISTORY_LIMIT = 1000;
+export const MAX_PRICE_HISTORY_LIMIT = 5000;
+
+export function normalizeLimit(
+  limit: number | undefined,
+  defaultLimit: number,
+  maxLimit: number,
+): number {
+  if (limit === undefined) return defaultLimit;
+  if (!Number.isFinite(limit)) return defaultLimit;
+  return Math.min(maxLimit, Math.max(1, Math.floor(limit)));
+}
+
 export interface PoolEvent {
   id: string;
   poolId: string;
@@ -182,7 +197,7 @@ export interface AnalyticsStore {
   /**
    * Query positions by owner.
    */
-  getPositions(owner?: string): Promise<Position[]>;
+  getPositions(owner?: string, limit?: number): Promise<Position[]>;
 
   // ─── Price history ──────────────────────────────────────────────────────
 
@@ -194,7 +209,7 @@ export interface AnalyticsStore {
   /**
    * Query price history for a pool over a time range.
    */
-  getPriceHistory(poolId: string, from: Seconds, to: Seconds): Promise<PricePoint[]>;
+  getPriceHistory(poolId: string, from: Seconds, to: Seconds, limit?: number): Promise<PricePoint[]>;
 
   // ─── Alerts ─────────────────────────────────────────────────────────────
 

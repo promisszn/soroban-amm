@@ -852,6 +852,16 @@ describe("positions", () => {
     assert.equal(alicePos.length, 1);
     assert.equal(alicePos[0].shares, 100);
   });
+
+  it("caps positions and priceHistory results via limit", () => {
+    const idx = makeIndexer();
+    for (let i = 0; i < 5; i += 1) {
+      idx.upsertPosition({ id: `p-${i}`, poolId: "p1", owner: "alice", shares: 10 + i, valueUsd: null });
+      idx.recordPrice({ poolId: "p1", timestamp: at(-100 + i), price: 1 + i, feeBps: 30 });
+    }
+    assert.equal(idx.getPositions("alice", 2).length, 2);
+    assert.equal(idx.getPriceHistory("p1", undefined, undefined, 3).length, 3);
+  });
 });
 
 describe("demo data", () => {

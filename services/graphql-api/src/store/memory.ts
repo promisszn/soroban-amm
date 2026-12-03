@@ -6,15 +6,20 @@
  * and development; production deployments should use SQLiteStore.
  */
 
-import type {
-  AnalyticsStore,
-  PoolEvent,
-  PoolStats,
-  Position,
-  PricePoint,
-  HealthAlert,
-  AlertConfig,
-  IngestionCursor,
+import {
+  DEFAULT_POSITIONS_LIMIT,
+  DEFAULT_PRICE_HISTORY_LIMIT,
+  MAX_POSITIONS_LIMIT,
+  MAX_PRICE_HISTORY_LIMIT,
+  normalizeLimit,
+  type AnalyticsStore,
+  type PoolEvent,
+  type PoolStats,
+  type Position,
+  type PricePoint,
+  type HealthAlert,
+  type AlertConfig,
+  type IngestionCursor,
 } from "./interface.js";
 import type { Seconds } from "../time.js";
 
@@ -90,9 +95,11 @@ export class MemoryStore implements AnalyticsStore {
     this.positions.set(position.id, position);
   }
 
-  async getPositions(owner?: string): Promise<Position[]> {
+  async getPositions(owner?: string, limit?: number): Promise<Position[]> {
+    const cap = normalizeLimit(limit, DEFAULT_POSITIONS_LIMIT, MAX_POSITIONS_LIMIT);
     const all = [...this.positions.values()];
-    return owner ? all.filter((p) => p.owner === owner) : all;
+    const filtered = owner ? all.filter((p) => p.owner === owner) : all;
+    return filtered.slice(0, cap);
   }
 
   async recordPrice(point: PricePoint): Promise<void> {
@@ -103,13 +110,17 @@ export class MemoryStore implements AnalyticsStore {
     poolId: string,
     from: Seconds,
     to: Seconds,
+    limit?: number,
   ): Promise<PricePoint[]> {
-    return this.priceHistory.filter(
-      (p) =>
-        p.poolId === poolId &&
-        p.timestamp >= from &&
-        p.timestamp <= to,
-    );
+    const cap = normalizeLimit(limit, DEFAULT_PRICE_HISTORY_LIMIT, MAX_PRICE_HISTORY_LIMIT);
+    return this.priceHistory
+      .filter(
+        (p) =>
+          p.poolId === poolId &&
+          p.timestamp >= from &&
+          p.timestamp <= to,
+      )
+      .slice(0, cap);
   }
 
   async setAlertConfig(config: AlertConfig): Promise<AlertConfig> {

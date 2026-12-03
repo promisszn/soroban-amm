@@ -108,4 +108,28 @@ describe("MemoryStore ingestion cursor", () => {
     assert.equal((await store.getCursor("C2"))?.ledger, 2000);
     assert.equal(await store.getCursor("C3"), null);
   });
+
+  it("enforces limit and max cap on getPositions and getPriceHistory", async () => {
+    const store = new MemoryStore();
+    for (let i = 0; i < 5; i += 1) {
+      await store.upsertPosition({
+        id: `pos-${i}`,
+        poolId: "pool-a",
+        owner: "alice",
+        shares: 10,
+        valueUsd: null,
+      });
+      await store.recordPrice({
+        poolId: "pool-a",
+        timestamp: asSeconds(100 + i),
+        price: 1 + i * 0.1,
+        feeBps: 30,
+      });
+    }
+
+    assert.equal((await store.getPositions("alice", 2)).length, 2);
+    assert.equal((await store.getPositions("alice", 0)).length, 1);
+    assert.equal((await store.getPriceHistory("pool-a", asSeconds(0), asSeconds(1000), 3)).length, 3);
+    assert.equal((await store.getPriceHistory("pool-a", asSeconds(0), asSeconds(1000), -5)).length, 1);
+  });
 });

@@ -102,6 +102,14 @@ export interface FlashLoanParams {
   tokenB: bigint;
 }
 
+/** Circuit breaker configuration returned by `get_circuit_breaker_config`. */
+export interface CircuitBreakerConfig {
+  thresholdBps: bigint;
+  cooldownSecs: bigint;
+  triggeredAt: bigint;
+  tripped: boolean;
+}
+
 /**
  * Every variant of `AmmError` in contracts/amm/src/lib.rs, keyed by the numeric
  * discriminant the contract assigns it — Issue #831.

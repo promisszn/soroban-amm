@@ -149,11 +149,13 @@ export async function gql(
   }
 }
 
+const HISTORY_LIMIT = 500;
+
 const QUERY = {
   stats: `query Stats($poolId: ID) { poolStats(poolId: $poolId) { poolId tokenA tokenB tvl volume24h fees24h swapCount priceDeviationBps } }`,
   health: `query Health($poolId: ID!) { poolHealth(poolId: $poolId) { poolId healthScore tvlScore volumeScore feeEfficiencyScore priceDeviationBps status alertsFired { poolId metric threshold currentValue firedAt } } }`,
   alerts: `query Alerts($poolId: ID) { alertConfigs(poolId: $poolId) { poolId metric comparison thresholdBps thresholdValue } }`,
-  history: `query History($poolId: ID!) { priceHistory(poolId: $poolId, from: 0) { poolId timestamp price feeBps } }`,
+  history: `query History($poolId: ID!, $limit: Int) { priceHistory(poolId: $poolId, from: 0, limit: $limit) { poolId timestamp price feeBps } }`,
   events: `query Events($poolId: ID) { poolEvents(poolId: $poolId, limit: 200) { id poolId type timestamp payload } }`,
 };
 
@@ -293,7 +295,7 @@ export function renderEvents(events) {
   }
 }
 
-export function renderHistory(history) {
+export function renderHistory(history, limit = HISTORY_LIMIT) {
   const chart = $("price-chart");
   if (!chart) return;
   chart.replaceChildren();
@@ -318,10 +320,11 @@ export function renderHistory(history) {
   const globalMax = Math.max(...buckets.map(b => b.max), 1);
   const globalMin = Math.min(...buckets.map(b => b.min), 0);
   
-  // Add axis label showing price range
+  // Add axis label showing price range and truncation notice if capped
   const axisLabel = document.createElement("div");
   axisLabel.className = "chart-axis-label";
-  axisLabel.textContent = `Range: ${globalMin.toFixed(6)} - ${globalMax.toFixed(6)}`;
+  const truncated = history.length >= limit ? ` (truncated at ${limit} points)` : "";
+  axisLabel.textContent = `Range: ${globalMin.toFixed(6)} - ${globalMax.toFixed(6)}${truncated}`;
   chart.appendChild(axisLabel);
   
   // Render bars representing min/max range for each bucket
@@ -420,7 +423,15 @@ export function createDashboardController({ apiUrl, poolId, pollIntervalMs = DEF
       ["m-tvl", "m-vol", "m-fees", "m-swaps", "health-score-text"].forEach((id) => setText(id, "—"));
       const currentUrl = field("api-url")?.value.trim() || url;
       const currentPool = field("pool-id")?.value.trim() || pool;
-      const entries = Object.entries(QUERY).map(async ([key, query]) => [key, await gql(currentUrl, query, { poolId: currentPool }, { timeoutMs })]);
+      const entries = Object.entries(QUERY).map(async ([key, query]) => [
+        key,
+        await gql(
+          currentUrl,
+          query,
+          key === "history" ? { poolId: currentPool, limit: HISTORY_LIMIT } : { poolId: currentPool },
+          { timeoutMs },
+        ),
+      ]);
       const results = await Promise.allSettled(entries);
       /** @type {Record<string, any>} */ const data = {};
       /** @type {string[]} */ const failures = [];

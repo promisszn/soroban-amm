@@ -311,9 +311,11 @@ export class PoolIndexer {
     return filtered.slice(-validatedLimit).reverse();
   }
 
-  getPositions(owner?: string): Position[] {
+  getPositions(owner?: string, limit = 100): Position[] {
+    const cap = Math.min(1000, Math.max(1, Math.floor(limit)));
     const all = [...this.positions.values()];
-    return owner ? all.filter((position) => position.owner === owner) : all;
+    const filtered = owner ? all.filter((position) => position.owner === owner) : all;
+    return filtered.slice(0, cap);
   }
 
   upsertPosition(position: Position): void { this.positions.set(position.id, position); }
@@ -321,10 +323,11 @@ export class PoolIndexer {
     this.priceHistory.push({ ...point, feeBpsSource: point.feeBpsSource ?? "default" });
   }
 
-  getPriceHistory(poolId: string, from?: Seconds, to?: Seconds): PricePoint[] {
+  getPriceHistory(poolId: string, from?: Seconds, to?: Seconds, limit = 1000): PricePoint[] {
+    const cap = Math.min(5000, Math.max(1, Math.floor(limit)));
     return this.priceHistory.filter((point) => point.poolId === poolId &&
       (from === undefined || point.timestamp >= from) &&
-      (to === undefined || point.timestamp <= to));
+      (to === undefined || point.timestamp <= to)).slice(0, cap);
   }
 
   getTwal(poolId: string, windowSeconds: number): number | null {

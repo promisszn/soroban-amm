@@ -703,6 +703,17 @@ test("renderHistory adds axis label with price range", () => {
   assert.equal(label, "Range: 0.000000 - 2.000000");
 });
 
+test("renderHistory displays truncation notice when response reaches limit", () => {
+  const doc = installFakeDocument(["price-chart"]);
+  const history = Array.from({ length: 500 }, (_, i) => ({
+    poolId: "p", timestamp: Date.now() + i * 1000, price: 1 + i * 0.001, feeBps: 30,
+  }));
+  renderHistory(history, 500);
+  const chart = doc.getElementById("price-chart");
+  const label = chart.children[0].textContent;
+  assert.ok(label.includes("truncated at 500 points"));
+});
+
 test("renderHealth uses configured threshold for deviation gauge color", () => {
   const doc = installFakeDocument(HEALTH_IDS);
   const health = {

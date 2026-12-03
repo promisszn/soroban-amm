@@ -225,10 +225,11 @@ export class SqliteStore implements AnalyticsStore {
     });
   }
 
-  async getPositions(owner?: string): Promise<Position[]> {
+  async getPositions(owner?: string, limit?: number): Promise<Position[]> {
+    const cap = Math.min(1000, Math.max(1, Math.floor(limit ?? 100)));
     const rows = (owner
-      ? this.db.prepare("SELECT * FROM positions WHERE owner = ? ORDER BY id").all(owner)
-      : this.db.prepare("SELECT * FROM positions ORDER BY id").all()) as SqlRow[];
+      ? this.db.prepare("SELECT * FROM positions WHERE owner = ? ORDER BY id LIMIT ?").all(owner, cap)
+      : this.db.prepare("SELECT * FROM positions ORDER BY id LIMIT ?").all(cap)) as SqlRow[];
     return rows.map(toPosition);
   }
 
@@ -244,12 +245,15 @@ export class SqliteStore implements AnalyticsStore {
     poolId: string,
     from: Seconds,
     to: Seconds,
+    limit?: number,
   ): Promise<PricePoint[]> {
+    const cap = Math.min(5000, Math.max(1, Math.floor(limit ?? 1000)));
     const rows = this.db.prepare(`
       SELECT * FROM price_history
       WHERE pool_id = ? AND timestamp BETWEEN ? AND ?
       ORDER BY timestamp ASC
-    `).all(poolId, from, to) as SqlRow[];
+      LIMIT ?
+    `).all(poolId, from, to, cap) as SqlRow[];
     return rows.map(toPricePoint);
   }
 

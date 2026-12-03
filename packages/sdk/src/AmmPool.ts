@@ -16,6 +16,7 @@ import {
 } from "@stellar/stellar-sdk";
 import type {
   AddLiquidityParams,
+  CircuitBreakerConfig,
   NetworkConfig,
   PoolInfo,
   RemoveLiquidityParams,
@@ -27,7 +28,7 @@ import type { AmmErrorCode, AmmErrorKey } from "./types.js";
 import { simulateRead } from "./internal/simulate.js";
 import { invoke } from "./internal/invoke.js";
 import type { InvocationResult, InvokeOptions, Signer } from "./internal/invoke.js";
-import { requireBigInt, requireText, toBigInt } from "./internal/decode.js";
+import { requireBigInt, requireBoolean, requireText, toBigInt } from "./internal/decode.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -35,8 +36,25 @@ function i128(value: bigint): xdr.ScVal {
   return nativeToScVal(value, { type: "i128" });
 }
 
+function u64(value: bigint): xdr.ScVal {
+  return nativeToScVal(value, { type: "u64" });
+}
+
 function addr(address: string): xdr.ScVal {
   return nativeToScVal(Address.fromString(address));
+}
+
+function optAddr(address?: string | null): xdr.ScVal {
+  if (address === undefined || address === null) return xdr.ScVal.scvVoid();
+  return xdr.ScVal.scvVec([addr(address)]);
+}
+
+function bytesN32(hash: string | Uint8Array): xdr.ScVal {
+  const bytes = typeof hash === "string" ? Buffer.from(hash, "hex") : Buffer.from(hash);
+  if (bytes.length !== 32) {
+    throw new RangeError(`expected 32-byte WASM hash, got ${bytes.length} bytes`);
+  }
+  return nativeToScVal(bytes, { type: "bytes" });
 }
 
 /**
@@ -260,6 +278,305 @@ export class AmmPool {
 
   async flashLoan(receiver: string, amountA: bigint, amountB: bigint, data: Uint8Array, signer: Signer, options?: InvokeOptions): Promise<InvocationResult<[bigint, bigint]>> {
     return this.execute("flash_loan", [addr(receiver), i128(amountA), i128(amountB), nativeToScVal(data, { type: "bytes" })], signer, options);
+  }
+
+  // ── Fee-on-transfer operations ─────────────────────────────────────────────
+
+  /** Parameters for `swap_fot`. */
+  swapFotParams(
+    trader: string,
+    tokenIn: string,
+    amountIn: bigint,
+    minOut: bigint,
+    minReceived: bigint,
+    deadline: bigint,
+    referrer?: string | null
+  ): xdr.ScVal[] {
+    return [
+      addr(trader),
+      addr(tokenIn),
+      i128(amountIn),
+      i128(minOut),
+      i128(minReceived),
+      u64(deadline),
+      optAddr(referrer),
+    ];
+  }
+
+  async swapFot(
+    trader: string,
+    tokenIn: string,
+    amountIn: bigint,
+    minOut: bigint,
+    minReceived: bigint,
+    deadline: bigint,
+    referrer: string | null | undefined,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<bigint>> {
+    return this.execute(
+      "swap_fot",
+      this.swapFotParams(trader, tokenIn, amountIn, minOut, minReceived, deadline, referrer),
+      signer,
+      options
+    );
+  }
+
+  /** Parameters for `add_liquidity_fot`. */
+  addLiquidityFotParams(
+    provider: string,
+    amountA: bigint,
+    amountB: bigint,
+    minReceivedA: bigint,
+    minReceivedB: bigint,
+    minShares: bigint,
+    deadline: bigint
+  ): xdr.ScVal[] {
+    return [
+      addr(provider),
+      i128(amountA),
+      i128(amountB),
+      i128(minReceivedA),
+      i128(minReceivedB),
+      i128(minShares),
+      u64(deadline),
+    ];
+  }
+
+  async addLiquidityFot(
+    provider: string,
+    amountA: bigint,
+    amountB: bigint,
+    minReceivedA: bigint,
+    minReceivedB: bigint,
+    minShares: bigint,
+    deadline: bigint,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<[bigint, bigint, bigint]>> {
+    return this.execute(
+      "add_liquidity_fot",
+      this.addLiquidityFotParams(provider, amountA, amountB, minReceivedA, minReceivedB, minShares, deadline),
+      signer,
+      options
+    );
+  }
+
+  // ── Admin & lifecycle operations ───────────────────────────────────────────
+
+  /** Parameters for `pause`. */
+  pauseParams(): xdr.ScVal[] {
+    return [];
+  }
+
+  async pause(signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("pause", this.pauseParams(), signer, options);
+  }
+
+  /** Parameters for `unpause`. */
+  unpauseParams(): xdr.ScVal[] {
+    return [];
+  }
+
+  async unpause(signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("unpause", this.unpauseParams(), signer, options);
+  }
+
+  /** Parameters for `update_fee`. */
+  updateFeeParams(newFeeBps: bigint): xdr.ScVal[] {
+    return [i128(newFeeBps)];
+  }
+
+  async updateFee(newFeeBps: bigint, signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("update_fee", this.updateFeeParams(newFeeBps), signer, options);
+  }
+
+  /** Parameters for `update_flash_loan_fee`. */
+  updateFlashLoanFeeParams(newFeeBps: bigint): xdr.ScVal[] {
+    return [i128(newFeeBps)];
+  }
+
+  async updateFlashLoanFee(newFeeBps: bigint, signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("update_flash_loan_fee", this.updateFlashLoanFeeParams(newFeeBps), signer, options);
+  }
+
+  /** Parameters for `set_protocol_fee`. */
+  setProtocolFeeParams(admin: string, recipient: string, protocolFeeBps: bigint): xdr.ScVal[] {
+    return [addr(admin), addr(recipient), i128(protocolFeeBps)];
+  }
+
+  async setProtocolFee(
+    admin: string,
+    recipient: string,
+    protocolFeeBps: bigint,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute(
+      "set_protocol_fee",
+      this.setProtocolFeeParams(admin, recipient, protocolFeeBps),
+      signer,
+      options
+    );
+  }
+
+  /** Parameters for `set_lp_rebate`. */
+  setLpRebateParams(admin: string, lpRebateBps: bigint): xdr.ScVal[] {
+    return [addr(admin), i128(lpRebateBps)];
+  }
+
+  async setLpRebate(
+    admin: string,
+    lpRebateBps: bigint,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute("set_lp_rebate", this.setLpRebateParams(admin, lpRebateBps), signer, options);
+  }
+
+  /** Parameters for `set_oracle`. */
+  setOracleParams(admin: string, oracle?: string | null): xdr.ScVal[] {
+    return [addr(admin), optAddr(oracle)];
+  }
+
+  async setOracle(
+    admin: string,
+    oracle: string | null | undefined,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute("set_oracle", this.setOracleParams(admin, oracle), signer, options);
+  }
+
+  /** Parameters for `set_max_oracle_deviation_bps`. */
+  setMaxOracleDeviationBpsParams(admin: string, maxDeviationBps: bigint): xdr.ScVal[] {
+    return [addr(admin), i128(maxDeviationBps)];
+  }
+
+  async setMaxOracleDeviationBps(
+    admin: string,
+    maxDeviationBps: bigint,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute(
+      "set_max_oracle_deviation_bps",
+      this.setMaxOracleDeviationBpsParams(admin, maxDeviationBps),
+      signer,
+      options
+    );
+  }
+
+  /** Parameters for `set_lp_locker`. */
+  setLpLockerParams(locker: string): xdr.ScVal[] {
+    return [addr(locker)];
+  }
+
+  async setLpLocker(locker: string, signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("set_lp_locker", this.setLpLockerParams(locker), signer, options);
+  }
+
+  /** Parameters for `propose_admin`. */
+  proposeAdminParams(currentAdmin: string, newAdmin: string): xdr.ScVal[] {
+    return [addr(currentAdmin), addr(newAdmin)];
+  }
+
+  async proposeAdmin(
+    currentAdmin: string,
+    newAdmin: string,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute("propose_admin", this.proposeAdminParams(currentAdmin, newAdmin), signer, options);
+  }
+
+  /** Parameters for `accept_admin`. */
+  acceptAdminParams(newAdmin: string): xdr.ScVal[] {
+    return [addr(newAdmin)];
+  }
+
+  async acceptAdmin(newAdmin: string, signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("accept_admin", this.acceptAdminParams(newAdmin), signer, options);
+  }
+
+  /** Parameters for `upgrade`. */
+  upgradeParams(newWasmHash: string | Uint8Array): xdr.ScVal[] {
+    return [bytesN32(newWasmHash)];
+  }
+
+  async upgrade(
+    newWasmHash: string | Uint8Array,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute("upgrade", this.upgradeParams(newWasmHash), signer, options);
+  }
+
+  /** Parameters for `withdraw_protocol_fees`. */
+  withdrawProtocolFeesParams(): xdr.ScVal[] {
+    return [];
+  }
+
+  async withdrawProtocolFees(signer: Signer, options?: InvokeOptions): Promise<InvocationResult<[bigint, bigint]>> {
+    return this.execute("withdraw_protocol_fees", this.withdrawProtocolFeesParams(), signer, options);
+  }
+
+  /** Return the current swap fee in basis points via `get_fee_info`. */
+  async getFeeInfo(): Promise<bigint> {
+    const raw = await this.simulate("get_fee_info");
+    return toBigInt(scValToNative(raw));
+  }
+
+  private decodeCircuitBreakerConfig(native: Record<string, unknown>): CircuitBreakerConfig {
+    return {
+      thresholdBps: requireBigInt(native, "threshold_bps", "CircuitBreakerConfig"),
+      cooldownSecs: requireBigInt(native, "cooldown_secs", "CircuitBreakerConfig"),
+      triggeredAt: requireBigInt(native, "triggered_at", "CircuitBreakerConfig"),
+      tripped: requireBoolean(native, "tripped", "CircuitBreakerConfig"),
+    };
+  }
+
+  /** Return the current circuit breaker configuration via `get_circuit_breaker_config`. */
+  async getCircuitBreakerConfig(): Promise<CircuitBreakerConfig> {
+    const raw = await this.simulate("get_circuit_breaker_config");
+    return this.decodeCircuitBreakerConfig(scValToNative(raw) as Record<string, unknown>);
+  }
+
+  /** Parameters for `set_circuit_breaker_config`. */
+  setCircuitBreakerConfigParams(thresholdBps: bigint, cooldownSecs: bigint): xdr.ScVal[] {
+    return [i128(thresholdBps), u64(cooldownSecs)];
+  }
+
+  async setCircuitBreakerConfig(
+    thresholdBps: bigint,
+    cooldownSecs: bigint,
+    signer: Signer,
+    options?: InvokeOptions
+  ): Promise<InvocationResult<void>> {
+    return this.execute(
+      "set_circuit_breaker_config",
+      this.setCircuitBreakerConfigParams(thresholdBps, cooldownSecs),
+      signer,
+      options
+    );
+  }
+
+  /** Parameters for `trip_circuit_breaker`. */
+  tripCircuitBreakerParams(): xdr.ScVal[] {
+    return [];
+  }
+
+  async tripCircuitBreaker(signer: Signer, options?: InvokeOptions): Promise<InvocationResult<void>> {
+    return this.execute("trip_circuit_breaker", this.tripCircuitBreakerParams(), signer, options);
+  }
+
+  /** Parameters for `try_circuit_breaker_recovery`. */
+  tryCircuitBreakerRecoveryParams(): xdr.ScVal[] {
+    return [];
+  }
+
+  async tryCircuitBreakerRecovery(signer: Signer, options?: InvokeOptions): Promise<InvocationResult<boolean>> {
+    return this.execute("try_circuit_breaker_recovery", this.tryCircuitBreakerRecoveryParams(), signer, options);
   }
 
   // ── Contract ID ────────────────────────────────────────────────────────────

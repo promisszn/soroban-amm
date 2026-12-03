@@ -53,13 +53,35 @@ fn get_amount_delta_positive() {
 #[test]
 fn position_outcome_scenario() {
     // Test LP outcome analytics with a hand-computed scenario
-    let outcome =
-        analytics::compute_position_outcome("pos-1".to_string(), 1_000_000i128, -100i32, 100i32);
+    let mut pool = ClPoolState::new("XLM", "USDC", 30, 10).unwrap();
+    let initial_price = pool.sqrt_price_x96();
+    pool.add_liquidity("pos-1", -100, 100, 1_000_000_000i128)
+        .unwrap();
+
+    let swap = pool.swap(true, 1_000_000, 0, 0).unwrap();
+    let pos = &pool.positions[&ClPoolState::position_key("pos-1", -100, 100)];
+    let fee_growth_inside = pool.fee_growth_inside(-100, 100);
+
+    let outcome = analytics::compute_position_outcome(&analytics::PositionOutcomeInput {
+        position_id: "pos-1".to_string(),
+        position: pos,
+        initial_sqrt_price_x96: initial_price,
+        final_sqrt_price_x96: pool.sqrt_price_x96(),
+        swap_history: &[swap],
+        fee_growth_inside,
+        rebalance_count: 0,
+        rebalancing_cost: 0,
+    });
 
     assert_eq!(outcome.position_id, "pos-1");
-    assert_eq!(outcome.liquidity, 1_000_000);
+    assert_eq!(outcome.liquidity, 1_000_000_000);
     assert_eq!(outcome.lower_tick, -100);
     assert_eq!(outcome.upper_tick, 100);
+    assert_eq!(outcome.time_in_range, 1.0);
+    assert_eq!(outcome.fees_earned_a, 2_999);
+    assert_eq!(outcome.fees_earned_b, 0);
+    assert!(outcome.capital_efficiency_multiple > 100.0);
+    assert!(outcome.impermanent_loss_bps >= 0);
 }
 
 #[test]
