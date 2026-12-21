@@ -33,20 +33,21 @@ function isPrivateOrReservedIpv4(hostname: string): boolean {
   const ip = ipv4ToInt(parts);
 
   return (
+    inIpv4Range(ip, "0.0.0.0", 8) || // this network
     inIpv4Range(ip, "127.0.0.0", 8) || // loopback
     inIpv4Range(ip, "169.254.0.0", 16) || // link-local (cloud metadata)
     inIpv4Range(ip, "10.0.0.0", 8) || // RFC1918
     inIpv4Range(ip, "172.16.0.0", 12) || // RFC1918
     inIpv4Range(ip, "192.168.0.0", 16) || // RFC1918
-    hostname === "0.0.0.0"
+    inIpv4Range(ip, "100.64.0.0", 10) // RFC 6598 CGNAT
   );
 }
 
 function isPrivateOrReservedIpv6(hostname: string): boolean {
   // Strip brackets/zone-id and normalise for comparison.
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "::1") return true; // loopback
-  if (host.startsWith("fe80:") || host.startsWith("fe80::")) return true; // link-local
+  if (host === "::" || host === "::1") return true; // unspecified/loopback
+  if (/^fe[89ab][0-9a-f]:/.test(host) || host.startsWith("fe80::")) return true; // link-local fe80::/10
   // Unique local addresses (fc00::/7), the private-range analogue for IPv6.
   if (/^f[cd][0-9a-f]{2}:/.test(host)) return true;
   return false;
@@ -75,9 +76,9 @@ export function validateWebhookUrl(raw: string): void {
   const allowPrivate = process.env["WEBHOOK_ALLOW_PRIVATE_TARGETS"] === "true";
   if (allowPrivate) return;
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
 
-  if (hostname === "localhost") {
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) {
     throw new InvalidWebhookUrlError(`url must not target localhost, got "${raw}"`);
   }
   if (isPrivateOrReservedIpv4(hostname)) {
