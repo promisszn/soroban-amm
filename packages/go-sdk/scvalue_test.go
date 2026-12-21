@@ -202,6 +202,76 @@ func TestDecodeScValRejectsKnownUnsupportedTypes(t *testing.T) {
 	}
 }
 
+func TestDecodeScValRejectsMalformedPayloads(t *testing.T) {
+	t.Run("trailing bytes after void", func(t *testing.T) {
+		var w xdrWriter
+		w.writeInt32(scvVoid)
+		w.writeUint32(0xdeadbeef)
+		if _, err := DecodeScVal(w.bytes()); !errors.Is(err, ErrXDR) {
+			t.Fatalf("expected ErrXDR for trailing bytes, got %v", err)
+		}
+	})
+
+	t.Run("invalid bool discriminant", func(t *testing.T) {
+		for _, raw := range []uint32{2, 0xffffffff} {
+			var w xdrWriter
+			w.writeInt32(scvBool)
+			w.writeUint32(raw)
+			if _, err := DecodeScVal(w.bytes()); !errors.Is(err, ErrXDR) {
+				t.Fatalf("bool %d: expected ErrXDR, got %v", raw, err)
+			}
+		}
+	})
+
+	t.Run("invalid optional vec present flag", func(t *testing.T) {
+		for _, present := range []uint32{2, 0xffffffff} {
+			var w xdrWriter
+			w.writeInt32(scvVec)
+			w.writeUint32(present)
+			w.writeUint32(0)
+			if _, err := DecodeScVal(w.bytes()); !errors.Is(err, ErrXDR) {
+				t.Fatalf("vec present %d: expected ErrXDR, got %v", present, err)
+			}
+		}
+	})
+
+	t.Run("invalid optional map present flag", func(t *testing.T) {
+		for _, present := range []uint32{2, 0xffffffff} {
+			var w xdrWriter
+			w.writeInt32(scvMap)
+			w.writeUint32(present)
+			w.writeUint32(0)
+			if _, err := DecodeScVal(w.bytes()); !errors.Is(err, ErrXDR) {
+				t.Fatalf("map present %d: expected ErrXDR, got %v", present, err)
+			}
+		}
+	})
+
+	t.Run("invalid public key type in account address", func(t *testing.T) {
+		var w xdrWriter
+		w.writeInt32(scvAddress)
+		w.writeInt32(scAddressAccount)
+		w.writeInt32(99)
+		w.writeRaw(make([]byte, 32))
+		if _, err := DecodeScVal(w.bytes()); !errors.Is(err, ErrScValue) {
+			t.Fatalf("expected ErrScValue for invalid PublicKeyType, got %v", err)
+		}
+	})
+
+	t.Run("excessive nesting depth", func(t *testing.T) {
+		var w xdrWriter
+		for i := 0; i < 100; i++ {
+			w.writeInt32(scvVec)
+			w.writeUint32(1)
+			w.writeUint32(1)
+		}
+		w.writeInt32(scvVoid)
+		if _, err := DecodeScVal(w.bytes()); !errors.Is(err, ErrXDR) {
+			t.Fatalf("expected ErrXDR for 100-level nested vec, got %v", err)
+		}
+	})
+}
+
 func TestScValAccessors(t *testing.T) {
 	m := Map(
 		ScMapEntry{Key: Symbol("amount"), Val: I128(big.NewInt(7))},
