@@ -82,6 +82,10 @@ export class BodyTooLargeError extends Error {
  */
 export function readBody(req: IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (!Number.isFinite(limit) || limit <= 0) {
+      reject(new RangeError("invalid body limit"));
+      return;
+    }
     const declared = Number(req.headers["content-length"]);
     if (Number.isFinite(declared) && declared > limit) {
       reject(new BodyTooLargeError(limit));
@@ -94,6 +98,8 @@ export function readBody(req: IncomingMessage, limit: number): Promise<string> {
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
+      req.off("aborted", onAbort);
+      req.off("close", onClose);
     };
     const onData = (chunk: Buffer) => {
       received += chunk.length;
@@ -113,9 +119,19 @@ export function readBody(req: IncomingMessage, limit: number): Promise<string> {
       cleanup();
       reject(err);
     };
+    const onAbort = () => {
+      cleanup();
+      chunks.length = 0;
+      reject(new Error("request aborted"));
+    };
+    const onClose = () => {
+      if (!req.complete) onAbort();
+    };
     req.on("data", onData);
     req.on("end", onEnd);
     req.on("error", onError);
+    req.on("aborted", onAbort);
+    req.on("close", onClose);
   });
 }
 
@@ -160,10 +176,11 @@ function optionalString(
   if (typeof value !== "string") {
     throw new ValidationError(field, `${field} must be a string`);
   }
+  if (value.trim() === "") throw new ValidationError(field, `${field} must not be empty`);
   if (value.length > maxLength) {
     throw new ValidationError(field, `${field} must be at most ${maxLength} characters`);
   }
-  return value;
+  return value.trim();
 }
 
 /**
@@ -192,10 +209,10 @@ export function parseWebhookRegistration(raw: string): WebhookRegistration {
   }
 
   const secret = optionalString(body, "secret", MAX_SECRET_LENGTH);
-  if (secret === "") throw new ValidationError("secret", "secret must not be empty");
+  if (secret !== undefined && secret.trim() === "") throw new ValidationError("secret", "secret must not be empty");
 
   return {
-    url,
+    url: url.trim(),
     contractId: optionalString(body, "contractId", MAX_CONTRACT_ID_LENGTH),
     eventType: optionalString(body, "eventType", MAX_EVENT_TYPE_LENGTH),
     secret,

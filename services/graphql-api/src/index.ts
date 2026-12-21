@@ -52,6 +52,8 @@ export async function startServer(port = 4000) {
   const contractIds = (process.env.CONTRACT_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
   const pollIntervalMs = process.env.POLL_INTERVAL_MS ? Number.parseInt(process.env.POLL_INTERVAL_MS, 10) : undefined;
   const startLedger = process.env.START_LEDGER ? Number.parseInt(process.env.START_LEDGER, 10) : undefined;
+  if (pollIntervalMs !== undefined && (!Number.isFinite(pollIntervalMs) || pollIntervalMs < 1)) throw new Error("Invalid POLL_INTERVAL_MS");
+  if (startLedger !== undefined && (!Number.isFinite(startLedger) || startLedger < 0)) throw new Error("Invalid START_LEDGER");
   let ingester: RpcIngester | undefined;
 
   const persistUpdate = async (event: PoolEvent): Promise<void> => {
