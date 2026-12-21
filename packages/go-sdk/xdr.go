@@ -145,6 +145,9 @@ func DecodeStrkey(s string) ([]byte, StrkeyKind, error) {
 	if s == "" {
 		return nil, StrkeyUnknown, fmt.Errorf("%w: empty address", ErrXDR)
 	}
+	if len(s) != 56 {
+		return nil, StrkeyUnknown, fmt.Errorf("%w: address %q has length %d, want 56", ErrXDR, s, len(s))
+	}
 	raw, err := base32NoPad.DecodeString(strings.ToUpper(s))
 	if err != nil {
 		return nil, StrkeyUnknown, fmt.Errorf("%w: address %q is not base32: %v", ErrXDR, s, err)

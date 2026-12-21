@@ -476,6 +476,31 @@ func TestDecodeStrkeyErrorsAreClassified(t *testing.T) {
 	}
 }
 
+func TestDecodeStrkeyRejectsNewlines(t *testing.T) {
+	cases := map[string]string{
+		"trailing lf":   zeroAccount + "\n",
+		"trailing crlf": zeroContract + "\r\n",
+		"embedded lf":   zeroAccount[:20] + "\n" + zeroAccount[20:],
+	}
+	for name, s := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw, kind, err := DecodeStrkey(s)
+			if !errors.Is(err, ErrXDR) {
+				t.Fatalf("DecodeStrkey(%q): expected ErrXDR, got %v", s, err)
+			}
+			if raw != nil || kind != StrkeyUnknown {
+				t.Fatalf("DecodeStrkey(%q): got (%x, %v), want (nil, StrkeyUnknown)", s, raw, kind)
+			}
+			if IsAccountAddress(s) {
+				t.Fatalf("IsAccountAddress(%q) = true, want false", s)
+			}
+			if IsContractAddress(s) {
+				t.Fatalf("IsContractAddress(%q) = true, want false", s)
+			}
+		})
+	}
+}
+
 func TestCRC16XModemKnownVector(t *testing.T) {
 	// CRC-16/XMODEM of "123456789" is 0x31C3; strkeys carry it little-endian.
 	got := crc16XModem([]byte("123456789"))
