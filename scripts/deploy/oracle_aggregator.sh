@@ -54,6 +54,7 @@ deploy_oracle_aggregator() {
     fi
   fi
 
+  verify_contract_admin oracle_aggregator "$ORACLE_AGGREGATOR_CONTRACT_ID" "$ADMIN_ADDRESS" get_admin
   CURRENT_STEP="verify oracle_aggregator"
   if invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_sources >/dev/null 2>/dev/null || invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_admin >/dev/null 2>/dev/null; then
     log "verified oracle_aggregator liveness"

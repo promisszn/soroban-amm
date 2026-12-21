@@ -56,6 +56,7 @@ deploy_incentive_campaigns() {
       else
         log "incentive_campaigns initialized"
       fi
+      verify_contract_admin incentive_campaigns "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" "$GOVERNANCE_CONTRACT_ID" get_governance
       persist_var "INCENTIVE_CAMPAIGNS_INITIALIZED" "1"
     fi
   fi
