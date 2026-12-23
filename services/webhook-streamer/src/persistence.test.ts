@@ -185,6 +185,39 @@ describe("FileStateStore", () => {
     assert.throws(() => new FileStateStore(dir), /unsupported format/);
   });
 
+  it("refuses a version 1 file whose sections have the wrong shape", () => {
+    const dir = tempDir();
+    for (const state of [
+      { subscriptions: "corrupt" },
+      { subscriptions: { subscriptions: {}, nextId: 1 } },
+      { subscriptions: { subscriptions: [] } },
+      { deadLetters: [] },
+      { deadLetters: { entries: [], nextId: "1" } },
+      { cursors: [] },
+      { cursors: null },
+      { cursors: { C1: { ledger: 5 } } },
+    ]) {
+      writeFileSync(join(dir, STATE_FILE_NAME), JSON.stringify({ version: 1, ...state }));
+      assert.throws(() => new FileStateStore(dir), StateFileError, JSON.stringify(state));
+    }
+  });
+
+  it("does not persist a failed write later, and cleans up its temp file", () => {
+    const dir = tempDir();
+    const file = join(dir, STATE_FILE_NAME);
+    const store = new FileStateStore(dir);
+    // A directory in the state file's place makes the final rename fail.
+    mkdirSync(file);
+    assert.throws(() => store.saveCursor("C1", { cursor: "uncommitted" }));
+    assert.deepEqual(readdirSync(dir), [STATE_FILE_NAME], "no temp file left behind");
+    assert.deepEqual(store.loadCursors(), {});
+
+    rmSync(file, { recursive: true });
+    store.saveDeadLetters({ entries: [], nextId: 2 });
+    const saved = JSON.parse(readFileSync(file, "utf8")) as { cursors: Record<string, CursorState> };
+    assert.deepEqual(saved.cursors, {});
+  });
+
   it("starts empty when the directory has no state yet", () => {
     const store = new FileStateStore(tempDir());
     assert.deepEqual(store.loadSubscriptions(), { subscriptions: [], nextId: 1 });

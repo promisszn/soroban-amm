@@ -311,6 +311,21 @@ describe("parseWebhookRegistration", () => {
     assert.equal(field('{"url":"https://example.com","secret":""}').field, "secret");
   });
 
+  it("rejects blank filters and secrets instead of treating them as wildcards", () => {
+    for (const name of ["contractId", "eventType", "secret"]) {
+      for (const value of ["", "   "]) {
+        assert.equal(field(JSON.stringify({ url: "https://example.com", [name]: value })).field, name);
+      }
+    }
+  });
+
+  it("trims the url and filters but keeps the signing secret byte for byte", () => {
+    assert.deepEqual(
+      parseWebhookRegistration('{"url":" https://example.com/h ","contractId":" C1 ","eventType":" swap ","secret":" s "}'),
+      { url: "https://example.com/h", contractId: "C1", eventType: "swap", secret: " s " },
+    );
+  });
+
   it("rejects a body that is not a JSON object", () => {
     for (const raw of ["[]", "null", '"str"', "7"]) assert.equal(field(raw).field, "body");
   });
@@ -366,6 +381,35 @@ describe("readBody", () => {
   it("returns a body within the limit", async () => {
     const { outcome } = await withServer(1024, (port) => post(port, Buffer.from("hello")));
     assert.equal(outcome, "hello");
+  });
+
+  it("rejects an unusable limit instead of running without one", async () => {
+    for (const limit of [Number.NaN, 0, -1]) {
+      const { outcome } = await withServer(limit, (port) => post(port, Buffer.from("hello")));
+      assert.ok(outcome instanceof RangeError, String(limit));
+    }
+  });
+
+  it("rejects when the client disconnects mid-body", async () => {
+    let settled: (value: unknown) => void;
+    const outcome = new Promise<unknown>((resolve) => (settled = resolve));
+    const server = createServer((req) => {
+      readBody(req, 1024).then(settled, settled);
+      req.once("data", () => client.destroy());
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = request({
+      host: "127.0.0.1", port: (server.address() as AddressInfo).port, method: "POST", headers: { "content-length": "100" },
+    });
+    client.on("error", () => {});
+    client.write("partial");
+    try {
+      const err = await outcome;
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /aborted/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("rejects on Content-Length alone, before buffering anything", async () => {

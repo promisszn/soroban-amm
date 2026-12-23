@@ -139,7 +139,10 @@ export class MemoryStore implements AnalyticsStore {
     const all = poolId
       ? this.firedAlerts.filter((a) => a.poolId === poolId)
       : this.firedAlerts;
-    return all.sort((a, b) => b.firedAt - a.firedAt).slice(0, limit);
+    // Sort a copy: `firedAlerts` must stay in insertion order for the size cap
+    // above. Reversing first keeps the newest insert ahead on equal `firedAt`,
+    // matching SqliteStore's `id DESC` tie-break.
+    return [...all].reverse().sort((a, b) => b.firedAt - a.firedAt).slice(0, limit);
   }
 
   async getCursor(contractId: string): Promise<IngestionCursor | null> {

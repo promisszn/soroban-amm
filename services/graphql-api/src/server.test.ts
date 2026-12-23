@@ -55,3 +55,48 @@ describe("GraphQL transport", () => {
     await client.dispose();
   });
 });
+
+describe("numeric environment variables", () => {
+  const names = ["STORE_TYPE", "PORT", "POLL_INTERVAL_MS", "START_LEDGER"];
+
+  async function withEnv(env: Record<string, string>, run: () => Promise<void>): Promise<void> {
+    const saved = names.map((name) => [name, process.env[name]] as const);
+    for (const name of names) delete process.env[name];
+    Object.assign(process.env, { STORE_TYPE: "memory" }, env);
+    try {
+      await run();
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  it("rejects invalid values, naming the variable", async () => {
+    const cases: Array<[string, string]> = [
+      ["POLL_INTERVAL_MS", "abc"], ["POLL_INTERVAL_MS", "0"], ["POLL_INTERVAL_MS", "-100"], ["POLL_INTERVAL_MS", "10abc"],
+      ["START_LEDGER", "abc"], ["START_LEDGER", "-5"], ["START_LEDGER", "1.5"],
+    ];
+    for (const [name, value] of cases) {
+      await withEnv({ [name]: value }, () =>
+        assert.rejects(startServer(0), new RegExp(`${name} must be an integer`), `${name}=${value}`));
+    }
+    for (const value of ["abc", "-1", "65536", "80x"]) {
+      await withEnv({ PORT: value }, () => assert.rejects(startServer(), /PORT must be an integer/, value));
+    }
+  });
+
+  it("honours PORT when no port is passed, and accepts valid values", async () => {
+    await withEnv({ PORT: "0", POLL_INTERVAL_MS: "1000", START_LEDGER: "0" }, async () => {
+      const running = await startServer();
+      try {
+        const address = running.httpServer.address();
+        assert.ok(address && typeof address === "object");
+        assert.notEqual(address.port, 4000);
+      } finally {
+        await running.stop();
+      }
+    });
+  });
+});

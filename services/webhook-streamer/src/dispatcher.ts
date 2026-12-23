@@ -462,7 +462,9 @@ export class WebhookDispatcher {
         redirect: "manual",
       });
 
-      await res.body?.cancel().catch(() => undefined);
+      // Discard the body so the socket is released. node-fetch bodies are Node
+      // streams, which have no `cancel()`.
+      res.body?.resume();
       if (res.ok) {
         return {
           attempt,

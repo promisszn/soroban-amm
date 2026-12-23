@@ -4,6 +4,7 @@ import { RpcIngester, type SorobanRpcEvent } from "./rpc.js";
 import { xdr, nativeToScVal } from "@stellar/stellar-sdk";
 import type { PoolEvent } from "../store/interface.js";
 import { asSeconds } from "../time.js";
+import { MemoryStore } from "../store/memory.js";
 
 // Helper to encode sample XDR fixtures for tests
 function encodeFixture(topicSymbol: string, schemaVersion: number, payload: unknown, traderOrProvider?: string): { topic: string[]; value: string } {
@@ -451,4 +452,85 @@ test("rm_liq_1s decodes one-sided liquidity removal without mapping token_out/to
     token_out: "USDC",
     total_out: 1200,
   });
+});
+
+/** Answers every getEvents call from `pages[contractId]`, in order. */
+function pagedFetch(pages: Record<string, Array<Record<string, unknown>>>): typeof fetch {
+  return stubFetch((body) => {
+    const [filter] = body.params["filters"] as Array<{ contractIds: string[] }>;
+    const result = pages[filter.contractIds[0]].shift();
+    return { ok: true, json: async () => ({ jsonrpc: "2.0", id: "1", result }) };
+  });
+}
+
+function swapAt(ledger: number, contractId = "C_POOL"): SorobanRpcEvent {
+  const fixture = encodeFixture("swap", 1, ["GC_IN", 1000, "GC_OUT", 950, null], "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF");
+  return {
+    type: "contract", ledger, ledgerClosedAt: new Date().toISOString(), contractId,
+    id: `evt-${ledger}`, pagingToken: `${ledger}-0`, topic: fixture.topic, value: fixture.value,
+    inSuccessfulContractInvocation: true,
+  };
+}
+
+test("a quiet contract does not trip the retention guard", async () => {
+  const originalFetch = global.fetch;
+  global.fetch = pagedFetch({ C_POOL: [
+    { events: [swapAt(100)], latestLedger: 100, oldestLedger: 1 },
+    { events: [], latestLedger: 6000, oldestLedger: 1 },
+    { events: [], latestLedger: 10_100, oldestLedger: 101 },
+    { events: [swapAt(10_105)], latestLedger: 10_110, oldestLedger: 111 },
+  ] });
+  try {
+    const seen: number[] = [];
+    const errors: Error[] = [];
+    const ingester = new RpcIngester(
+      { rpcUrl: "https://rpc.test", contractIds: ["C_POOL"], startLedger: 50 },
+      async (event) => { seen.push(event.ledger); },
+      async (error) => { errors.push(error); },
+    );
+    for (let i = 0; i < 4; i++) await internals(ingester)._poll();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(seen, [100, 10_105]);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("getLagLedgers reports the furthest-behind contract", () => {
+  const ingester = new RpcIngester(
+    { rpcUrl: "https://rpc.test", contractIds: ["A", "B"] }, async () => {}, async () => {},
+  );
+  const state = ingester as unknown as { contractLedgers: Map<string, number>; lastSeenLedger: number };
+  assert.equal(ingester.getLagLedgers(), 0, "nothing polled yet");
+  state.contractLedgers.set("A", 5000);
+  state.contractLedgers.set("B", 100);
+  state.lastSeenLedger = 5000;
+  assert.equal(ingester.getLagLedgers(), 4900);
+});
+
+test("a failed cursor read is retried on the next poll", async () => {
+  const originalFetch = global.fetch;
+  const starts: unknown[] = [];
+  global.fetch = stubFetch((body) => {
+    starts.push(body.params["startLedger"]);
+    return { ok: true, json: async () => ({ jsonrpc: "2.0", id: "1", result: { events: [], latestLedger: 900, oldestLedger: 1 } }) };
+  });
+  try {
+    const store = new MemoryStore();
+    await store.setCursor({ contractId: "C_POOL", ledger: 777, txHash: "t", eventIndex: 0, updatedAt: asSeconds(1) });
+    const read = store.getCursor.bind(store);
+    let failures = 1;
+    store.getCursor = async (id) => {
+      if (failures-- > 0) throw new Error("store offline");
+      return read(id);
+    };
+    const ingester = new RpcIngester(
+      { rpcUrl: "https://rpc.test", contractIds: ["C_POOL"], startLedger: 50 }, async () => {}, async () => {}, store,
+    );
+    await internals(ingester)._poll().catch(() => {});
+    await internals(ingester)._poll();
+    assert.deepEqual(starts, [777]);
+  } finally {
+    global.fetch = originalFetch;
+  }
 });

@@ -870,3 +870,55 @@ test("gql surfaces clean timeout error when an abort-aware fetch rejects with Ab
     /timed out after 25ms/,
   );
 });
+
+test("renderStats restores the metric cards after the all-pools overview", () => {
+  const doc = installFakeDocument(["metrics-grid"]);
+  for (const stats of [[SAMPLE_STATS], []]) {
+    renderStats(stats, "");
+    assert.equal(doc.getElementById("m-tvl"), null, "the overview replaces the cards");
+    renderStats([SAMPLE_STATS], "pool-a");
+    assert.equal(doc.getElementById("metrics-grid").children.length, 4);
+    assert.ok(doc.getElementById("m-tvl").textContent.includes("tokens"));
+    assert.ok(doc.getElementById("m-tvl-sub").textContent.includes("AAA"));
+    assert.ok(doc.getElementById("m-vol-sub").textContent.includes("Fee income"));
+    assert.equal(doc.getElementById("m-swaps").textContent, Number(1234).toLocaleString());
+  }
+});
+
+test("the first refresh scales the deviation gauge with the fetched threshold", async () => {
+  const doc = setupRefreshTestDom();
+  for (const id of HEALTH_IDS) doc.registerElement(id, {});
+  const responses = {
+    ...QUERY_RESPONSES,
+    Health: { poolHealth: { healthScore: 80, tvlScore: 1, volumeScore: 1, feeEfficiencyScore: 1, priceDeviationBps: 50, status: "Healthy", alertsFired: [] } },
+    Alerts: { alertConfigs: [{ poolId: "pool-a", metric: "price_deviation", thresholdBps: 200 }] },
+  };
+  globalThis.fetch = async (_url, options) => {
+    const { query } = JSON.parse(options.body);
+    const key = Object.keys(responses).find((k) => query.includes(`query ${k}`));
+    return { ok: true, json: async () => ({ data: responses[key] }) };
+  };
+  await createDashboardController({ apiUrl: "http://api.test", poolId: "pool-a" }).refresh();
+  assert.equal(doc.getElementById("dev-fill").style.width, "25%");
+});
+
+test("addAlert ignores a blank threshold", async () => {
+  const doc = setupRefreshTestDom();
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; return { ok: true, json: async () => ({ data: {} }) }; };
+  doc.registerElement("alert-metric", { value: "tvl" });
+  const controller = createDashboardController({ apiUrl: "http://api.test", poolId: "pool-a" });
+  for (const value of ["", "   "]) {
+    doc.registerElement("alert-threshold", { value });
+    await controller.addAlert();
+  }
+  assert.equal(calls, 0);
+});
+
+test("heatmap bars expose their tooltip text to CSS", () => {
+  const doc = installFakeDocument(["heatmap"]);
+  renderHeatmap([]);
+  const bars = doc.getElementById("heatmap").children;
+  assert.equal(bars.length, 24);
+  for (const bar of bars) assert.equal(bar.dataset.tip, bar.title);
+});

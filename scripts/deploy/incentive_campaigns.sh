@@ -41,35 +41,37 @@ deploy_incentive_campaigns() {
 
   if should_skip_persisted "INCENTIVE_CAMPAIGNS_INITIALIZED"; then
     log "skipping incentive_campaigns initialize (already done)"
-  else
-    if ! should_deploy "incentive_campaigns"; then
-      log "skipping incentive_campaigns initialize (--only/--skip filter)"
-    else
-      CURRENT_STEP="initialize incentive_campaigns"
-      log "initializing incentive_campaigns governance=$GOVERNANCE_CONTRACT_ID"
-      if ! invoke "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" initialize --governance "$GOVERNANCE_CONTRACT_ID" >/dev/null 2>&1; then
-        warn "failed to initialize incentive_campaigns — may already be initialized"
-        # Verify liveness as fallback
-        if invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" list_campaigns >/dev/null 2>/dev/null || invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" get_next_campaign_id >/dev/null 2>/dev/null; then
-          log "incentive_campaigns already initialized (liveness ok)"
-        fi
-      else
-        log "incentive_campaigns initialized"
-      fi
-      verify_contract_admin incentive_campaigns "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" "$GOVERNANCE_CONTRACT_ID" get_governance
-      persist_var "INCENTIVE_CAMPAIGNS_INITIALIZED" "1"
-    fi
+    CURRENT_STEP="verify incentive_campaigns"
+    verify_incentive_campaigns "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" "$GOVERNANCE_CONTRACT_ID"
+    return 0
+  fi
+  if ! should_deploy "incentive_campaigns"; then
+    log "skipping incentive_campaigns initialize (--only/--skip filter)"
+    return 0
   fi
 
-  CURRENT_STEP="verify incentive_campaigns"
-  local ver paused
-  ver=$(invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" version 2>/dev/null || echo "")
-  paused=$(invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" is_paused 2>/dev/null || echo "")
-  if (invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" get_next_campaign_id >/dev/null 2>/dev/null || invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" list_campaigns >/dev/null 2>/dev/null) && [[ -n "$ver" ]] && [[ -n "$paused" ]]; then
-    log "verified incentive_campaigns liveness (version=$ver is_paused=$paused)"
-  elif invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" get_next_campaign_id >/dev/null 2>/dev/null || invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" list_campaigns >/dev/null 2>/dev/null; then
-    log "verified incentive_campaigns liveness"
+  CURRENT_STEP="initialize incentive_campaigns"
+  log "initializing incentive_campaigns governance=$GOVERNANCE_CONTRACT_ID"
+  if invoke "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" initialize --governance "$GOVERNANCE_CONTRACT_ID" >/dev/null 2>&1; then
+    log "incentive_campaigns initialized"
+  elif invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" get_governance >/dev/null 2>&1; then
+    # A previous run initialized it but died before persisting the marker. The
+    # verification below decides whether its governance is the intended one.
+    log "incentive_campaigns already initialized"
   else
-    warn "incentive_campaigns verification: read failed"
+    die "failed to initialize incentive_campaigns at $INCENTIVE_CAMPAIGNS_CONTRACT_ID"
   fi
+
+  # Verified before the marker is written, so a hijacked or half-initialized
+  # instance is never recorded as done.
+  CURRENT_STEP="verify incentive_campaigns"
+  verify_incentive_campaigns "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" "$GOVERNANCE_CONTRACT_ID"
+  persist_var "INCENTIVE_CAMPAIGNS_INITIALIZED" "1"
+}
+
+# verify_incentive_campaigns ID EXPECTED_GOVERNANCE
+# `initialize` takes no require_auth, so whoever calls it first picks the
+# governance address. Read it back and abort the deploy if it is not ours.
+verify_incentive_campaigns() {
+  verify_contract_admin incentive_campaigns "$1" "$2" get_governance
 }

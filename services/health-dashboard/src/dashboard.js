@@ -166,12 +166,44 @@ function setSectionState(message) {
   if (state) { state.textContent = message; state.hidden = !message; }
 }
 
+const METRIC_CARDS = [
+  { id: "m-tvl", title: "Total Value Locked", hasSub: true },
+  { id: "m-vol", title: "24h Volume", hasSub: true },
+  { id: "m-fees", title: "24h Fees", hasSub: true },
+  { id: "m-swaps", title: "Swap Count (all-time)", hasSub: false },
+];
+
+/** Rebuilds the metric cards from index.html after the all-pools overview replaced them. */
+function restoreMetricCards() {
+  const grid = $("metrics-grid");
+  if (!grid || $("m-tvl")) return;
+  const line = (className, text) => {
+    const el = document.createElement("div");
+    el.className = className;
+    el.textContent = text;
+    return el;
+  };
+  grid.replaceChildren(...METRIC_CARDS.map(({ id, title, hasSub }) => {
+    const card = document.createElement("div");
+    card.className = "card";
+    const value = line("card-value", "—");
+    value.id = id;
+    const sub = line("card-sub", "\u00a0");
+    if (hasSub) sub.id = `${id}-sub`;
+    card.appendChild(line("card-title", title));
+    card.appendChild(value);
+    card.appendChild(sub);
+    return card;
+  }));
+}
+
 export function renderStats(stats, poolId) {
   // When no pool is selected, show overview table instead of single-pool stats
   if (!poolId) {
     renderPoolsOverview(stats);
     return;
   }
+  restoreMetricCards();
   const value = stats?.[0];
   if (!value) { ["m-tvl", "m-vol", "m-fees", "m-swaps"].forEach((id) => setText(id, "—")); return; }
   // Show raw token amounts with symbols, not dollar signs
@@ -421,8 +453,8 @@ export function createDashboardController({ apiUrl, poolId, pollIntervalMs = DEF
       ["m-tvl", "m-vol", "m-fees", "m-swaps", "health-score-text"].forEach((id) => setText(id, "—"));
       const currentUrl = field("api-url")?.value.trim() || url;
       const currentPool = field("pool-id")?.value.trim() || pool;
-      const entries = Object.entries(QUERY).map(async ([key, query]) => [key, await gql(currentUrl, query, { poolId: currentPool }, { timeoutMs })]);
-      const results = await Promise.allSettled(entries);
+      const requests = Object.values(QUERY).map((query) => gql(currentUrl, query, { poolId: currentPool }, { timeoutMs }));
+      const results = await Promise.allSettled(requests);
       /** @type {Record<string, any>} */ const data = {};
       /** @type {string[]} */ const failures = [];
       results.forEach((result, index) => { const key = Object.keys(QUERY)[index]; if (result.status === "fulfilled") data[key] = result.value; else failures.push(`${key}: ${formatError(result.reason)}`); });
@@ -430,7 +462,7 @@ export function createDashboardController({ apiUrl, poolId, pollIntervalMs = DEF
       renderStats(data.stats?.poolStats, currentPool); renderHealth(currentPool ? data.health?.poolHealth : null, configs); renderEvents(currentPool ? data.events?.poolEvents : []); renderHistory(currentPool ? data.history?.priceHistory : []);
       const selectedPool = currentPool ? data.stats?.poolStats?.find((item) => item.poolId === currentPool) : undefined;
       renderHeatmap(currentPool ? data.events?.poolEvents : [], selectedPool);
-      if (data.alerts?.alertConfigs) { configs = data.alerts.alertConfigs; renderAlertConfigs(configs, removeAlert); }
+      if (data.alerts?.alertConfigs) renderAlertConfigs(configs, removeAlert);
       if (failures.length === Object.keys(QUERY).length) { setStatus("Error", "error", failures.join("; ")); setSectionState(`Unable to load dashboard data. ${failures[0]}`); const retry = $("btn-retry"); if (retry) retry.hidden = false; }
       // Retry is only useful when something failed; hide it on a fully successful refresh.
       else { setStatus(failures.length ? "Degraded" : "Connected", failures.length ? "error" : "connected", failures.join("; ")); setSectionState(failures.length ? `Degraded: ${failures.join("; ")}` : data.stats?.poolStats?.length ? "" : "No pools indexed yet"); const retry = $("btn-retry"); if (retry) retry.hidden = !failures.length; setText("last-updated", `Last updated ${new Date().toLocaleTimeString()}`); }

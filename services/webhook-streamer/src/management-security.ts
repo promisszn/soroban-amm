@@ -180,7 +180,7 @@ function optionalString(
   if (value.length > maxLength) {
     throw new ValidationError(field, `${field} must be at most ${maxLength} characters`);
   }
-  return value.trim();
+  return value;
 }
 
 /**
@@ -208,13 +208,13 @@ export function parseWebhookRegistration(raw: string): WebhookRegistration {
     throw new ValidationError("url", `url must be at most ${MAX_URL_LENGTH} characters`);
   }
 
+  // Not trimmed: it is the signing key, so the receiver must hold the same bytes.
   const secret = optionalString(body, "secret", MAX_SECRET_LENGTH);
-  if (secret !== undefined && secret.trim() === "") throw new ValidationError("secret", "secret must not be empty");
 
   return {
     url: url.trim(),
-    contractId: optionalString(body, "contractId", MAX_CONTRACT_ID_LENGTH),
-    eventType: optionalString(body, "eventType", MAX_EVENT_TYPE_LENGTH),
+    contractId: optionalString(body, "contractId", MAX_CONTRACT_ID_LENGTH)?.trim(),
+    eventType: optionalString(body, "eventType", MAX_EVENT_TYPE_LENGTH)?.trim(),
     secret,
   };
 }

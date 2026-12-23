@@ -142,6 +142,43 @@ describe("validateWebhookUrl (SSRF protection)", () => {
         );
     });
 
+    it("rejects reserved ranges and names that used to slip through", () => {
+        for (const url of [
+            "http://[::ffff:127.0.0.1]/x",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:10.0.0.1]/x",
+            "http://[::127.0.0.1]/x",
+            "http://[64:ff9b::169.254.169.254]/x",
+            "http://[::]/x",
+            "http://[fe90::1]/x",
+            "http://[febf::1]/x",
+            "http://[fd00::1]/x",
+            "http://0.1.2.3/x",
+            "http://100.64.0.1/x",
+            "http://127.0.0.1./x",
+            "http://localhost./x",
+            "http://sub.localhost/x",
+        ]) {
+            assert.throws(
+                () => validateWebhookUrl(url),
+                InvalidWebhookUrlError,
+                url,
+            );
+        }
+    });
+
+    it("still accepts public addresses near the reserved ranges", () => {
+        for (const url of [
+            "http://[2606:2800:220:1:248:1893:25c8:1946]/hook",
+            "http://[::ffff:93.184.216.34]/hook",
+            "http://100.128.0.1/hook",
+            "http://93.184.216.34/hook",
+            "https://localhost.example.com/hook",
+        ]) {
+            assert.doesNotThrow(() => validateWebhookUrl(url), url);
+        }
+    });
+
     it("rejects non-http(s) schemes", () => {
         assert.throws(
             () => validateWebhookUrl("javascript:alert(1)"),
@@ -1303,6 +1340,40 @@ describe("local webhook delivery integration", () => {
             d.resetMetrics();
             assert.equal(d.metrics().attempted, 0);
         });
+    });
+
+    describe("redirects", () => {
+        for (const status of [301, 302, 307, 308]) {
+            it(`does not follow or retry a ${status}`, async () => {
+                const internal = await startServer(() => ({ status: 200 }));
+                let hits = 0;
+                const redirector = createServer((req, res) => {
+                    hits++;
+                    req.resume();
+                    res.writeHead(status, { Location: internal.url });
+                    res.end();
+                });
+                await new Promise<void>((resolve) =>
+                    redirector.listen(0, "127.0.0.1", resolve),
+                );
+                try {
+                    const { port } = redirector.address() as AddressInfo;
+                    const reg = new WebhookRegistry();
+                    reg.register(`http://127.0.0.1:${port}/hook`);
+                    const d = makeDispatcher(reg, { maxRetries: 3 });
+                    const [r] = await d.dispatch(EVENT);
+                    assert.equal(internal.hits(), 0);
+                    assert.equal(hits, 1);
+                    assert.equal(r.success, false);
+                    assert.equal(r.statusCode, status);
+                    assert.equal(r.failureKind, "http");
+                } finally {
+                    redirector.closeAllConnections();
+                    redirector.close();
+                    await internal.close();
+                }
+            });
+        }
     });
 
     describe("request shape", () => {

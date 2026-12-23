@@ -283,7 +283,9 @@ jobs:
 
       - name: Summarize dry run
         if: env.DRY_RUN == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           {
             echo "## Release dry run passed"
             echo

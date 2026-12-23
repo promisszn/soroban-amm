@@ -43,14 +43,28 @@ function isPrivateOrReservedIpv4(hostname: string): boolean {
   );
 }
 
+/**
+ * The IPv4 address inside an IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible
+ * (`::/96`) or NAT64 (`64:ff9b::/96`) literal. `URL` has already rewritten any
+ * dotted form to hex, e.g. `::ffff:127.0.0.1` to `::ffff:7f00:1`.
+ */
+function embeddedIpv4(host: string): string | undefined {
+  const match = /^(?:::ffff:|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (!match) return undefined;
+  const hi = Number.parseInt(match[1], 16);
+  const lo = Number.parseInt(match[2], 16);
+  return [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff].join(".");
+}
+
 function isPrivateOrReservedIpv6(hostname: string): boolean {
   // Strip brackets/zone-id and normalise for comparison.
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (host === "::" || host === "::1") return true; // unspecified/loopback
-  if (/^fe[89ab][0-9a-f]:/.test(host) || host.startsWith("fe80::")) return true; // link-local fe80::/10
+  if (/^fe[89ab][0-9a-f]:/.test(host)) return true; // link-local fe80::/10
   // Unique local addresses (fc00::/7), the private-range analogue for IPv6.
   if (/^f[cd][0-9a-f]{2}:/.test(host)) return true;
-  return false;
+  const ipv4 = embeddedIpv4(host);
+  return ipv4 !== undefined && isPrivateOrReservedIpv4(ipv4);
 }
 
 /**

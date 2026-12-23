@@ -103,6 +103,24 @@ function emptyState(): StateFile {
   };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** An absent section is fine; a present one needs its list and a finite `nextId`. */
+function isIdList(section: unknown, listKey: string): boolean {
+  if (section === undefined) return true;
+  return isPlainObject(section) && Array.isArray(section[listKey]) && Number.isFinite(section["nextId"]);
+}
+
+function isCursorMap(section: unknown): boolean {
+  if (section === undefined) return true;
+  return (
+    isPlainObject(section) &&
+    Object.values(section).every((state) => isPlainObject(state) && typeof state["cursor"] === "string")
+  );
+}
+
 /**
  * Single-file JSON store. The file holds subscription secrets (they are needed
  * to sign deliveries and replays), so it is created readable by the owner only.
@@ -135,8 +153,17 @@ export class FileStateStore implements StateStore {
           "Refusing to start; move the file aside to start fresh.",
       );
     }
-    if (file.subscriptions !== undefined && (typeof file.subscriptions !== "object" || file.subscriptions === null)) {
-      throw new StateFileError(`${this.path} has corrupt subscriptions state.`);
+    for (const [section, valid] of [
+      ["subscriptions", isIdList(file.subscriptions, "subscriptions")],
+      ["deadLetters", isIdList(file.deadLetters, "entries")],
+      ["cursors", isCursorMap(file.cursors)],
+    ] as const) {
+      if (!valid) {
+        throw new StateFileError(
+          `${this.path} has corrupt ${section} state. ` +
+            "Refusing to start; fix or move the file aside to start fresh.",
+        );
+      }
     }
     const empty = emptyState();
     return {
@@ -148,7 +175,7 @@ export class FileStateStore implements StateStore {
   }
 
   /** Writes the whole state atomically: temp file, fsync, rename. */
-  private write(nextState: StateFile = this.state): void {
+  private write(nextState: StateFile): void {
     const tmp = `${this.path}.${process.pid}.tmp`;
     const fd = openSync(tmp, "w", 0o600);
     try {
