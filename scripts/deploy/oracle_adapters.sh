@@ -3,6 +3,9 @@
 
 deploy_oracle_adapters() {
   CURRENT_CONTRACT="oracle_adapters"
+  FACTORY_CONTRACT_ID="${FACTORY_CONTRACT_ID:-$(get_persisted FACTORY_CONTRACT_ID)}"
+  TWAP_CONSUMER_CONTRACT_ID="${TWAP_CONSUMER_CONTRACT_ID:-$(get_persisted TWAP_CONSUMER_CONTRACT_ID)}"
+  if ! should_deploy "oracle_adapters"; then return 0; fi
   if [[ -z "${FACTORY_CONTRACT_ID:-}" || -z "${TWAP_CONSUMER_CONTRACT_ID:-}" ]]; then
     warn "factory or twap_consumer missing - skipping oracle adapters"
     return 0

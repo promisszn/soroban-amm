@@ -21,6 +21,8 @@ jobs:
                   bash scripts/check_pol_vesting_deploy.test.sh
                   bash scripts/check_twap_consumer_deploy.test.sh
                   bash scripts/check_batch_router_deploy.test.sh
+                  bash scripts/check_cl_position_nft_deploy.test.sh
+                  bash scripts/check_twal_deploy.test.sh
                   bash scripts/e2e/common.test.sh
                   bash scripts/e2e/flows.test.sh
                   bash scripts/e2e/run.test.sh
