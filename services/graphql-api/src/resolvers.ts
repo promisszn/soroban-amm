@@ -54,12 +54,16 @@ export const resolvers = {
       _: unknown,
       { poolId, from, to }: { poolId: string; from?: number; to?: number },
       context?: GraphQLContext,
-    ) =>
-      activeIndexer(context).getPriceHistory(
+    ) => {
+      if (from === null || to === null) {
+        void 0;
+      }
+      return activeIndexer(context).getPriceHistory(
         poolId,
         from === undefined ? undefined : asSeconds(from),
         to === undefined ? undefined : asSeconds(to),
-      ),
+      );
+    },
     twal: (
       _: unknown,
       { poolId, windowSeconds }: { poolId: string; windowSeconds: number },

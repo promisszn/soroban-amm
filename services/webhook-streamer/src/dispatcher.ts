@@ -459,8 +459,10 @@ export class WebhookDispatcher {
         headers,
         body,
         signal: controller.signal,
+        redirect: "manual",
       });
 
+      await res.body?.cancel().catch(() => undefined);
       if (res.ok) {
         return {
           attempt,
