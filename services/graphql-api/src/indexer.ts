@@ -200,8 +200,10 @@ export class PoolIndexer {
       ? toStr(event.payload["tokenB"])
       : toStr(event.payload["token_out"] ?? event.payload["tokenB"]);
     const existing = this.stats.get(event.poolId);
-    const tokenA = config?.tokenA ?? existing?.tokenA ?? tokenIn;
-    const tokenB = config?.tokenB ?? existing?.tokenB ?? tokenOut;
+    const isSwap = event.type === "swap" || event.type === "swap_out";
+    const canBackfillFromPayload = !isSwap || (Boolean(tokenIn) && Boolean(tokenOut) && tokenIn !== tokenOut);
+    const tokenA = config?.tokenA || existing?.tokenA || (canBackfillFromPayload ? tokenIn : "");
+    const tokenB = config?.tokenB || existing?.tokenB || (canBackfillFromPayload ? tokenOut : "");
     const feeBps = toNumber(event.payload["feeBps"] ?? config?.feeBps ?? DEFAULT_FEE_BPS);
     const feeBpsSource = (event.payload["feeBpsSource"] ?? (config?.feeBps === undefined ? "default" : "configured")) as "configured" | "default";
     const stats: PoolStats = existing ?? {
@@ -209,6 +211,8 @@ export class PoolIndexer {
       volume24h: 0, fees24h: 0, feeBps, feeBpsSource, swapCount: 0,
       priceDeviationBps: 0, lastUpdate: event.timestamp,
     };
+    if (!stats.tokenA && tokenA) stats.tokenA = tokenA;
+    if (!stats.tokenB && tokenB) stats.tokenB = tokenB;
     stats.feeBps = feeBps;
     stats.feeBpsSource = feeBpsSource;
     stats.lastUpdate = event.timestamp;

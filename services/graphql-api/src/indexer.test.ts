@@ -192,6 +192,123 @@ describe("indexEvent", () => {
     const [pos] = idx.getPositions("lp1");
     assert.equal(pos.shares, 300);
   });
+
+  it("backfills tokenA and tokenB from swaps on an unconfigured pool after tokenless add_liquidity", () => {
+    const idx = new PoolIndexer(() => NOW);
+    idx.indexEvent({
+      id: "a1",
+      poolId: "unconfigured-pool",
+      type: "add_liquidity",
+      timestamp: NOW,
+      payload: { provider: "lp1", amountA: 10_000, amountB: 20_000, shares: 1_000 },
+    });
+
+    let [stats] = idx.getPoolStats("unconfigured-pool");
+    assert.equal(stats.tokenA, "");
+    assert.equal(stats.tokenB, "");
+    assert.equal(stats.reserveA, 10_000);
+    assert.equal(stats.reserveB, 20_000);
+
+    // First swap (A -> B) backfills tokenA/tokenB and updates reserves, volume, fees, and price history.
+    idx.indexEvent(
+      swapEvent({
+        id: "s1",
+        poolId: "unconfigured-pool",
+        payload: { amountIn: 500, amountOut: 600, fee: 5, token_in: "XLM", token_out: "USDC" },
+      }),
+    );
+
+    [stats] = idx.getPoolStats("unconfigured-pool");
+    assert.equal(stats.tokenA, "XLM");
+    assert.equal(stats.tokenB, "USDC");
+    assert.equal(stats.reserveA, 10_500);
+    assert.equal(stats.reserveB, 19_400);
+    assert.equal(stats.volume24h, 600);
+    assert.equal(stats.fees24h, 6);
+    assert.deepEqual(
+      idx.getPriceHistory("unconfigured-pool").map((point) => point.price),
+      [1.2],
+    );
+
+    // Second swap (B -> A) uses the backfilled token pair in the reverse direction.
+    idx.indexEvent(
+      swapEvent({
+        id: "s2",
+        poolId: "unconfigured-pool",
+        payload: { amountIn: 600, amountOut: 500, fee: 6, token_in: "USDC", token_out: "XLM" },
+      }),
+    );
+
+    [stats] = idx.getPoolStats("unconfigured-pool");
+    assert.equal(stats.tokenA, "XLM");
+    assert.equal(stats.tokenB, "USDC");
+    assert.equal(stats.reserveA, 10_000);
+    assert.equal(stats.reserveB, 20_000);
+    assert.equal(stats.volume24h, 1_200);
+    assert.equal(stats.fees24h, 12);
+    assert.deepEqual(
+      idx.getPriceHistory("unconfigured-pool").map((point) => point.price),
+      [1.2, 1.2],
+    );
+  });
+
+  it("does not backfill tokenA/tokenB from a swap with missing or identical tokens", () => {
+    const idx = new PoolIndexer(() => NOW);
+    idx.indexEvent({
+      id: "a1",
+      poolId: "unconfigured-pool",
+      type: "add_liquidity",
+      timestamp: NOW,
+      payload: { provider: "lp1", amountA: 1_000, amountB: 2_000, shares: 100 },
+    });
+
+    idx.indexEvent(
+      swapEvent({
+        id: "s-same",
+        poolId: "unconfigured-pool",
+        payload: { amountIn: 100, amountOut: 100, fee: 1, token_in: "XLM", token_out: "XLM" },
+      }),
+    );
+    idx.indexEvent(
+      swapEvent({
+        id: "s-missing",
+        poolId: "unconfigured-pool",
+        payload: { amountIn: 100, amountOut: 100, fee: 1, token_in: "XLM" },
+      }),
+    );
+
+    const [stats] = idx.getPoolStats("unconfigured-pool");
+    assert.equal(stats.tokenA, "");
+    assert.equal(stats.tokenB, "");
+    assert.equal(stats.volume24h, 0);
+    assert.equal(idx.getPriceHistory("unconfigured-pool").length, 0);
+  });
+
+  it("keeps configured poolConfigs tokenA/tokenB precedence over event payloads", () => {
+    const idx = makeIndexer();
+    idx.indexEvent({
+      id: "a1",
+      poolId: "p1",
+      type: "add_liquidity",
+      timestamp: NOW,
+      payload: { provider: "lp1", amountA: 10_000, amountB: 20_000, shares: 1_000 },
+    });
+    idx.indexEvent(
+      swapEvent({
+        id: "s1",
+        poolId: "p1",
+        payload: { amountIn: 600, amountOut: 500, fee: 6, token_in: "USDC", token_out: "XLM" },
+      }),
+    );
+
+    const [stats] = idx.getPoolStats("p1");
+    assert.equal(stats.tokenA, "XLM");
+    assert.equal(stats.tokenB, "USDC");
+    assert.equal(stats.reserveA, 9_500);
+    assert.equal(stats.reserveB, 20_600);
+    assert.equal(stats.volume24h, 600);
+    assert.equal(stats.fees24h, 6);
+  });
 });
 
 // ── Retention pruning ────────────────────────────────────────────────────
