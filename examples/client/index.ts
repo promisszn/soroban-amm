@@ -1,13 +1,20 @@
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AmmPool, FactoryClient, TokenClient } from "@soroban-amm/sdk";
 import { parseAmountIn, parseDeadlineSeconds, parseSlippageBps } from "./config.js";
 import { makeKeypairSigner } from "./signer.js";
 
-const rpcUrl = process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org";
-const networkPassphrase = process.env.STELLAR_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015";
-const poolId = required("AMM_CONTRACT_ID");
-const tokenInId = required("TOKEN_IN_CONTRACT_ID");
-const sourceAddress = required("SOURCE_ADDRESS");
-const lpTokenId = process.env.LP_TOKEN_CONTRACT_ID;
+export interface ClientConfig {
+  rpcUrl: string;
+  networkPassphrase: string;
+  contractId: string;
+}
+
+export interface MainDeps {
+  createPool?: (cfg: ClientConfig) => Pick<AmmPool, "getInfo" | "simulateSwap" | "swap" | "addLiquidity" | "removeLiquidity" | "sharesOf">;
+  createToken?: (cfg: ClientConfig) => Pick<TokenClient, "symbol" | "balance">;
+  createFactory?: (cfg: ClientConfig) => Pick<FactoryClient, "allPools">;
+}
 
 function required(name: string): string {
   const value = process.env[name];
@@ -15,39 +22,50 @@ function required(name: string): string {
   return value;
 }
 
-function config(contractId: string) {
-  return { rpcUrl, networkPassphrase, contractId };
-}
-
-async function main(): Promise<void> {
-  const pool = new AmmPool(config(poolId));
-  const token = new TokenClient(config(tokenInId));
+export async function main(deps: MainDeps = {}): Promise<void> {
+  const rpcUrl = process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org";
+  const networkPassphrase = process.env.STELLAR_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015";
+  const lpTokenId = process.env.LP_TOKEN_CONTRACT_ID;
   const factoryId = process.env.FACTORY_CONTRACT_ID;
-  const factory = factoryId ? new FactoryClient(config(factoryId)) : undefined;
 
+  // Build a signer from SIGNING_SECRET_KEY. Set DRY_RUN=1 to skip writes and
+  // only print the reviewed parameters — useful when no funded key is available.
+  const dryRun = process.env.DRY_RUN === "1";
+
+  let poolId: string;
+  let tokenInId: string;
+  let sourceAddress: string;
   let amountIn: bigint;
   let deadlineSeconds: number;
   let slippageBps: bigint;
+  let signer: ReturnType<typeof makeKeypairSigner> | null;
   try {
+    poolId = required("AMM_CONTRACT_ID");
+    tokenInId = required("TOKEN_IN_CONTRACT_ID");
+    sourceAddress = required("SOURCE_ADDRESS");
     amountIn = parseAmountIn(process.env.SWAP_AMOUNT_IN);
     deadlineSeconds = parseDeadlineSeconds(process.env.DEADLINE_SECONDS);
     slippageBps = parseSlippageBps(process.env.SLIPPAGE_BPS);
+    signer = dryRun ? null : makeKeypairSigner();
+    if (signer && await signer.publicKey() !== sourceAddress) {
+      throw new Error("SIGNING_SECRET_KEY does not match SOURCE_ADDRESS");
+    }
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Invalid configuration: ${message}`);
     process.exitCode = 1;
     return;
   }
+
+  const config = (contractId: string): ClientConfig => ({ rpcUrl, networkPassphrase, contractId });
+  const createPool = deps.createPool ?? ((cfg: ClientConfig) => new AmmPool(cfg));
+  const createToken = deps.createToken ?? ((cfg: ClientConfig) => new TokenClient(cfg));
+  const createFactory = deps.createFactory ?? ((cfg: ClientConfig) => new FactoryClient(cfg));
+
+  const pool = createPool(config(poolId));
+  const token = createToken(config(tokenInId));
+  const factory = factoryId ? createFactory(config(factoryId)) : undefined;
   const deadline = BigInt(Math.floor(Date.now() / 1000) + deadlineSeconds);
-
-  // Build a signer from SIGNING_SECRET_KEY. Set DRY_RUN=1 to skip writes and
-  // only print the reviewed parameters — useful when no funded key is available.
-  const dryRun = process.env.DRY_RUN === "1";
-  const signer = dryRun ? null : makeKeypairSigner();
-
-  if (signer && await signer.publicKey() !== sourceAddress) {
-    throw new Error("SIGNING_SECRET_KEY does not match SOURCE_ADDRESS");
-  }
 
   // 1. Read pool info to confirm the pair and current reserves.
   const info = await pool.getInfo();
@@ -80,8 +98,8 @@ async function main(): Promise<void> {
   }
 
   // 4. Add liquidity — opt-in via ADD_LIQUIDITY=1 so the default run is a swap only.
-  const tokenSymbol = await token.symbol();
   if (process.env.ADD_LIQUIDITY === "1") {
+    const tokenSymbol = await token.symbol();
     const addDeadline = BigInt(Math.floor(Date.now() / 1000) + deadlineSeconds);
     const addParams = {
       provider: sourceAddress,
@@ -99,15 +117,17 @@ async function main(): Promise<void> {
   }
 
   // 5. Read the LP token balance after the add-liquidity transaction confirms.
+  let lpShares: bigint | undefined;
   if (lpTokenId) {
-    console.log("LP shares", await new TokenClient(config(lpTokenId)).balance(sourceAddress));
+    lpShares = await createToken(config(lpTokenId)).balance(sourceAddress);
+    console.log("LP shares", lpShares);
   } else {
     console.log("Set LP_TOKEN_CONTRACT_ID to read LP shares.");
   }
 
   // 6. Remove liquidity — opt-in via REMOVE_LIQUIDITY=1.
-  if (process.env.REMOVE_LIQUIDITY === "1" && lpTokenId) {
-    const shares = await new TokenClient(config(lpTokenId)).balance(sourceAddress);
+  if (process.env.REMOVE_LIQUIDITY === "1") {
+    const shares = lpShares ?? await pool.sharesOf(sourceAddress);
     if (shares > 0n) {
       const removeDeadline = BigInt(Math.floor(Date.now() / 1000) + deadlineSeconds);
       const removeParams = {
@@ -131,8 +151,14 @@ async function main(): Promise<void> {
   if (factory) console.log("Known pools", await factory.allPools());
 }
 
-main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(`AMM contract call failed: ${message}. See docs/error-codes.md for recovery guidance.`);
-  process.exitCode = 1;
-});
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`AMM contract call failed: ${message}. See docs/error-codes.md for recovery guidance.`);
+    process.exitCode = 1;
+  });
+}
