@@ -156,7 +156,10 @@ func TestNewClientValidatesConfig(t *testing.T) {
 		"bad signer address": {
 			RPCURL:            "http://localhost:8000",
 			NetworkPassphrase: NetworkTestnet,
-			Signer:            SignerFunc{Addr: "nope"},
+			Signer: SignerFunc{
+				Addr: "nope",
+				Sign: func(_ context.Context, envelopeXDR, _ string) (string, error) { return envelopeXDR, nil },
+			},
 		},
 	}
 
@@ -1160,10 +1163,11 @@ func TestValidateSigner(t *testing.T) {
 	if err := ValidateSigner(nil); !errors.Is(err, ErrNoSigner) {
 		t.Fatalf("expected ErrNoSigner, got %v", err)
 	}
-	if err := ValidateSigner(SignerFunc{Addr: "nope"}); !errors.Is(err, ErrSignerAddress) {
+	sign := func(_ context.Context, envelopeXDR, _ string) (string, error) { return envelopeXDR, nil }
+	if err := ValidateSigner(SignerFunc{Addr: "nope", Sign: sign}); !errors.Is(err, ErrSignerAddress) {
 		t.Fatalf("expected ErrSignerAddress, got %v", err)
 	}
-	if err := ValidateSigner(SignerFunc{Addr: zeroAccount}); err != nil {
+	if err := ValidateSigner(SignerFunc{Addr: zeroAccount, Sign: sign}); err != nil {
 		t.Fatalf("a well-formed signer should validate, got %v", err)
 	}
 }
