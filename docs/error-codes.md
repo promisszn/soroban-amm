@@ -260,6 +260,9 @@ Defined in [contracts/dex_aggregator/src/lib.rs](../contracts/dex_aggregator/src
 | 7 | `Paused` | A state-mutating entrypoint (`set_max_hops`, `register_cl_pool`, `set_routing_tokens`, `remove_cl_pool`, `execute_route`, `swap_best`) was called while the aggregator is paused. Quotes (`find_best_route`, `get_quote`, `is_price_within_tolerance`) stay callable. | Wait for the admin to call `unpause`; check `is_paused` first. |
 | 8 | `Unauthorized` | `pause` or `unpause` was called with an `admin` address that does not match the stored admin. | Pass the stored admin address and sign with its key. |
 | 9 | `InvalidFeeBps` | `register_cl_pool` was called with a `fee_bps` outside `[0, 10 000)`. | Use a fee in `0..=9 999`, mirroring the factory's validation. |
+| 10 | `InvalidRoute` | The supplied `RouteQuote` is structurally invalid: `hops.len()` exceeds the stored `max_hops`, a hop has `token_in == token_out`, consecutive hops are discontinuous (`hops[i].token_out != hops[i + 1].token_in`), a registered pool does not trade the hop's `(token_in, token_out)` pair, or a CL hop's `zero_for_one` contradicts its `token_in` (#1644). | Build the route from `find_best_route` / `get_quote`, or ensure each hop chains token-out to token-in and matches its pool's tokens and direction. |
+| 11 | `InvalidAmount` | `execute_route` was called with `amount_in <= 0` or `min_out < 0` (#1644). | Pass a strictly positive `amount_in` and a non-negative `min_out`. |
+| 12 | `PoolCallFailed` | A hop pool's swap call failed with an error other than slippage (e.g. paused, empty reserves, insufficient liquidity, or a host-level failure) during `execute_route` (#1644). | Inspect the hop pools (pause state, reserves, liquidity) before retrying. |
 
 ---
 
@@ -515,6 +518,7 @@ Defined in [contracts/router/src/lib.rs](../contracts/router/src/lib.rs) as `Rou
 | 12 | `NoPendingAdmin` | `accept_admin` was called without a pending nomination. | Call `propose_admin` first. |
 | 13 | `PoolCallFailed` | A hop pool rejected a swap or quote call (e.g. paused, empty reserves, or another pool-level error). | Inspect the hop pools along the path (pause state, reserves, liquidity) before retrying. |
 | 14 | `PathTooLong` | The path has more than `MAX_PATH_LEN` (8) tokens (#1355). Every swap, quote and path view rejects it; `is_path_routable` returns `false`. | Split the route into paths of at most eight tokens. |
+| 15 | `DuplicatePool` | The path traverses the same unordered token pair more than once (e.g. `[A, B, A]` or `[A, B, C, A, B]`), so a later hop would be quoted against stale pre-hop reserves (#1641). Every swap, quote and path view rejects it; `is_path_routable` returns `false`. | Use a path where every hop uses a distinct pool. |
 
 ---
 
