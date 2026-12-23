@@ -310,6 +310,7 @@ export class RpcPoller {
       }
       out.push(...page.events);
     }
+    if (!dispatch || this.running) this.lastErrorValue = undefined;
     return out;
   }
 
@@ -463,11 +464,13 @@ export class RpcPoller {
     params: Record<string, unknown>
   ): Promise<T> {
     const id = ++this.requestId;
+    const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 10_000);
     const resp = await this.fetchFn(this.rpcUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-    });
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
     if (!resp.ok) {
       throw new RawRpcError(
         `HTTP ${resp.status} from RPC ${method}`,

@@ -289,6 +289,6 @@ jobs:
             echo
             echo "Tag: \`$RELEASE_TAG\`  "
             echo "Commit: \`$RELEASE_COMMIT\`  "
-            echo "Artifacts: see the `release-dry-run-$RELEASE_TAG` workflow artifact."
+            echo "Artifacts: see the \`release-dry-run-$RELEASE_TAG\` workflow artifact."
             echo "A draft release was created and smoke tested; it remains unpublished."
           } >> "$GITHUB_STEP_SUMMARY"

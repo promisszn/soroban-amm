@@ -379,6 +379,7 @@ export function renderHeatmap(events, pool) {
     bar.className = "heatmap-bar";
     bar.style.height = `${Math.max(4, amount / max * 56)}px`;
     bar.title = `${23 - index}h ago: ${formatMetric(amount)}${unit}`;
+    bar.dataset.tip = bar.title;
     heatmap.appendChild(bar);
   });
 }
@@ -425,6 +426,7 @@ export function createDashboardController({ apiUrl, poolId, pollIntervalMs = DEF
       /** @type {Record<string, any>} */ const data = {};
       /** @type {string[]} */ const failures = [];
       results.forEach((result, index) => { const key = Object.keys(QUERY)[index]; if (result.status === "fulfilled") data[key] = result.value; else failures.push(`${key}: ${formatError(result.reason)}`); });
+      if (data.alerts?.alertConfigs) configs = data.alerts.alertConfigs;
       renderStats(data.stats?.poolStats, currentPool); renderHealth(currentPool ? data.health?.poolHealth : null, configs); renderEvents(currentPool ? data.events?.poolEvents : []); renderHistory(currentPool ? data.history?.priceHistory : []);
       const selectedPool = currentPool ? data.stats?.poolStats?.find((item) => item.poolId === currentPool) : undefined;
       renderHeatmap(currentPool ? data.events?.poolEvents : [], selectedPool);
@@ -439,7 +441,7 @@ export function createDashboardController({ apiUrl, poolId, pollIntervalMs = DEF
   }
 
   async function addAlert() {
-    const metric = field("alert-metric")?.value; const thresholdInput = field("alert-threshold"); const threshold = Number(thresholdInput?.value); if (!metric || !Number.isFinite(threshold) || threshold < 0) return;
+    const metric = field("alert-metric")?.value; const thresholdInput = field("alert-threshold"); const rawThreshold = thresholdInput?.value.trim() ?? ""; const threshold = Number(rawThreshold); if (!rawThreshold || !metric || !Number.isFinite(threshold) || threshold < 0) return;
     // "price_deviation" is basis points; "tvl" and "volume24h" are raw values in the metric's native units.
     const comparison = metric === "tvl" ? "below" : "above";
     const thresholdBps = metric === "price_deviation" ? threshold : undefined;
