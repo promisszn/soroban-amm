@@ -81,7 +81,7 @@ jobs:
             # fast, and does not need this job's compiler to match the CLI's
             # locked dependency tree the way `cargo install` would.
             - name: Install Stellar CLI
-              uses: stellar/stellar-cli@v30.0.1
+              uses: stellar/stellar-cli@v30.1.0
             - name: Check committed ABI against contract interfaces
               run: make check-abi
             - name: Test ABI generator and checker
