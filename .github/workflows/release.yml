@@ -105,7 +105,7 @@ jobs:
         run: make check-test-modules
 
       - name: Install Stellar CLI
-        uses: stellar/stellar-cli@v30.0.1
+        uses: stellar/stellar-cli@v30.1.0
 
       - name: ABI check
         run: bash scripts/check_abi.sh
