@@ -363,52 +363,9 @@ impl DexAggregator {
         amount_in: i128,
         max_hops: u32,
     ) -> Result<RouteQuote, AggregatorError> {
-        let factory = Self::read_factory(&env)?;
-        Self::extend_ttl(&env);
-        assert!(token_in != token_out, "same token");
-        assert!(amount_in > 0, "amount must be positive");
-        let stored_max_hops: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxHops)
-            .unwrap_or(Self::DEFAULT_MAX_HOPS);
-        let cap = max_hops.min(stored_max_hops);
-        if cap == 0 {
-            return Err(AggregatorError::NoRouteFound);
-        }
         let (quote, runner_up) =
-            Self::search_best_bfs(&env, &factory, &token_in, &token_out, amount_in, cap)?;
-
-        // The venue a route is *entered* through identifies the decision: it is
-        // the pool the aggregator picked over every alternative first hop.
-        let venue = quote.hops.get(0).unwrap();
-        soroban_amm_sdk::emit_versioned_event!(
-            &env,
-            (symbol_short!("route_sel"),),
-            (
-                venue.pool.clone(),
-                venue.pool_kind.clone(),
-                amount_in,
-                quote.amount_out
-            )
-        );
-
-        // Only meaningful when a second venue actually produced a quote; with a
-        // single venue there is no improvement to measure.
-        if let Some((alt_pool, alt_kind, alt_out)) = runner_up {
-            soroban_amm_sdk::emit_versioned_event!(
-                &env,
-                (symbol_short!("route_alt"),),
-                (
-                    venue.pool.clone(),
-                    quote.amount_out,
-                    alt_pool,
-                    alt_kind,
-                    alt_out
-                )
-            );
-        }
-
+            Self::select_route(&env, &token_in, &token_out, amount_in, max_hops, true)?;
+        Self::emit_route_selected(&env, amount_in, &quote, runner_up);
         Ok(quote)
     }
 
@@ -433,53 +390,11 @@ impl DexAggregator {
         deadline: u64,
     ) -> Result<i128, AggregatorError> {
         Self::require_not_paused(&env)?;
-        let factory = Self::read_factory(&env)?;
+        Self::read_factory(&env)?;
         Self::extend_ttl(&env);
         trader.require_auth();
-        if amount_in <= 0 || min_out < 0 {
-            return Err(AggregatorError::InvalidAmount);
-        }
-        let stored_max_hops: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxHops)
-            .unwrap_or(Self::DEFAULT_MAX_HOPS);
-        if route.hops.len() > stored_max_hops {
-            return Err(AggregatorError::InvalidRoute);
-        }
-        if route.hops.is_empty() || route.amount_out < min_out {
-            return Err(AggregatorError::SlippageExceeded);
-        }
-        if deadline < env.ledger().timestamp() {
-            return Err(AggregatorError::SlippageExceeded);
-        }
-        let entry = route.hops.get(0).unwrap();
-        let exit = route.hops.get(route.hops.len() - 1).unwrap();
-        let amount_out = Self::execute_hops(
-            &env,
-            &factory,
-            &route.hops,
-            &trader,
-            amount_in,
-            min_out,
-            deadline,
-        )?;
-
-        // `amount_out` is what the pools actually returned, not `route.amount_out`,
-        // which is only the quote the route was planned against.
-        soroban_amm_sdk::emit_versioned_event!(
-            &env,
-            (symbol_short!("route_exe"),),
-            (
-                trader,
-                entry.token_in.clone(),
-                exit.token_out.clone(),
-                amount_in,
-                amount_out,
-                entry.pool.clone()
-            )
-        );
-
+        let amount_out = Self::settle_route(&env, &route, &trader, amount_in, min_out, deadline)?;
+        Self::emit_route_executed(&env, &route, trader, amount_in, amount_out);
         Ok(amount_out)
     }
 
@@ -518,8 +433,34 @@ impl DexAggregator {
             .instance()
             .get(&DataKey::MaxHops)
             .unwrap_or(Self::DEFAULT_MAX_HOPS);
-        let quote = Self::find_best_route(env.clone(), token_in, token_out, amount_in, max_hops)?;
-        Self::execute_route(env, quote, trader, amount_in, min_out, deadline)
+        // Asking every quoted pool whether it is paused roughly doubles the
+        // cost of the search, so first trust the quotes. Pools after the first
+        // are checked before any token moves.
+        let (mut quote, mut runner_up) =
+            Self::select_route(&env, &token_in, &token_out, amount_in, max_hops, false)?;
+        trader.require_auth();
+        let mut settled = None;
+        if (1..quote.hops.len()).all(|i| Self::is_unpaused(&env, &quote.hops.get(i).unwrap())) {
+            let result = Self::settle_route(&env, &quote, &trader, amount_in, min_out, deadline);
+            // If the first pool is paused, its swap is what failed, so nothing
+            // has moved and searching again is safe.
+            let first_paused = result == Err(AggregatorError::PoolCallFailed)
+                && !Self::is_unpaused(&env, &quote.hops.get(0).unwrap());
+            if !first_paused {
+                settled = Some(result?);
+            }
+        }
+        let amount_out = match settled {
+            Some(amount_out) => amount_out,
+            None => {
+                (quote, runner_up) =
+                    Self::select_route(&env, &token_in, &token_out, amount_in, max_hops, true)?;
+                Self::settle_route(&env, &quote, &trader, amount_in, min_out, deadline)?
+            }
+        };
+        Self::emit_route_selected(&env, amount_in, &quote, runner_up);
+        Self::emit_route_executed(&env, &quote, trader, amount_in, amount_out);
+        Ok(amount_out)
     }
 
     pub fn is_price_within_tolerance(
@@ -571,6 +512,153 @@ impl DexAggregator {
         true
     }
 
+    /// Search for the best route, also returning the runner-up venue.
+    /// `skip_paused` leaves out paused AMM pools at the cost of one more call
+    /// per quoted pool; without it the caller has to handle them.
+    #[allow(clippy::type_complexity)]
+    fn select_route(
+        env: &Env,
+        token_in: &Address,
+        token_out: &Address,
+        amount_in: i128,
+        max_hops: u32,
+        skip_paused: bool,
+    ) -> Result<(RouteQuote, Option<(Address, PoolKind, i128)>), AggregatorError> {
+        let factory = Self::read_factory(env)?;
+        Self::extend_ttl(env);
+        assert!(token_in != token_out, "same token");
+        assert!(amount_in > 0, "amount must be positive");
+        let stored_max_hops: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxHops)
+            .unwrap_or(Self::DEFAULT_MAX_HOPS);
+        let cap = max_hops.min(stored_max_hops);
+        if cap == 0 {
+            return Err(AggregatorError::NoRouteFound);
+        }
+        Self::search_best_bfs(
+            env,
+            &factory,
+            token_in,
+            token_out,
+            amount_in,
+            cap,
+            skip_paused,
+        )
+    }
+
+    fn emit_route_selected(
+        env: &Env,
+        amount_in: i128,
+        quote: &RouteQuote,
+        runner_up: Option<(Address, PoolKind, i128)>,
+    ) {
+        // The venue a route is *entered* through identifies the decision: it is
+        // the pool the aggregator picked over every alternative first hop.
+        let venue = quote.hops.get(0).unwrap();
+        soroban_amm_sdk::emit_versioned_event!(
+            env,
+            (symbol_short!("route_sel"),),
+            (
+                venue.pool.clone(),
+                venue.pool_kind.clone(),
+                amount_in,
+                quote.amount_out
+            )
+        );
+
+        // Only meaningful when a second venue actually produced a quote; with a
+        // single venue there is no improvement to measure.
+        if let Some((alt_pool, alt_kind, alt_out)) = runner_up {
+            soroban_amm_sdk::emit_versioned_event!(
+                env,
+                (symbol_short!("route_alt"),),
+                (
+                    venue.pool.clone(),
+                    quote.amount_out,
+                    alt_pool,
+                    alt_kind,
+                    alt_out
+                )
+            );
+        }
+    }
+
+    fn emit_route_executed(
+        env: &Env,
+        route: &RouteQuote,
+        trader: Address,
+        amount_in: i128,
+        amount_out: i128,
+    ) {
+        let entry = route.hops.get(0).unwrap();
+        let exit = route.hops.get(route.hops.len() - 1).unwrap();
+        // `amount_out` is what the pools actually returned, not `route.amount_out`,
+        // which is only the quote the route was planned against.
+        soroban_amm_sdk::emit_versioned_event!(
+            env,
+            (symbol_short!("route_exe"),),
+            (
+                trader,
+                entry.token_in.clone(),
+                exit.token_out.clone(),
+                amount_in,
+                amount_out,
+                entry.pool.clone()
+            )
+        );
+    }
+
+    /// Validate `route` and swap along it. The caller must already have checked
+    /// the trader's authorization.
+    fn settle_route(
+        env: &Env,
+        route: &RouteQuote,
+        trader: &Address,
+        amount_in: i128,
+        min_out: i128,
+        deadline: u64,
+    ) -> Result<i128, AggregatorError> {
+        let factory = Self::read_factory(env)?;
+        if amount_in <= 0 || min_out < 0 {
+            return Err(AggregatorError::InvalidAmount);
+        }
+        let stored_max_hops: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxHops)
+            .unwrap_or(Self::DEFAULT_MAX_HOPS);
+        if route.hops.len() > stored_max_hops {
+            return Err(AggregatorError::InvalidRoute);
+        }
+        if route.hops.is_empty() || route.amount_out < min_out {
+            return Err(AggregatorError::SlippageExceeded);
+        }
+        if deadline < env.ledger().timestamp() {
+            return Err(AggregatorError::SlippageExceeded);
+        }
+        Self::execute_hops(
+            env,
+            &factory,
+            &route.hops,
+            trader,
+            amount_in,
+            min_out,
+            deadline,
+        )
+    }
+
+    /// Whether a hop's pool accepts swaps. The search only returns CL pools it
+    /// has already checked, so only AMM pools need asking.
+    fn is_unpaused(env: &Env, hop: &RouteHop) -> bool {
+        hop.pool_kind == PoolKind::Cl
+            || matches!(
+                AmmPoolClient::new(env, &hop.pool).try_is_paused(),
+                Ok(Ok(false))
+            )
+    }
+
     /// Breadth-first search for the best route, plus the runner-up quote.
     ///
     /// The second element is the best *other* venue that completed a route to
@@ -584,6 +672,7 @@ impl DexAggregator {
         token_out: &Address,
         amount_in: i128,
         max_hops: u32,
+        skip_paused: bool,
     ) -> Result<(RouteQuote, Option<(Address, PoolKind, i128)>), AggregatorError> {
         let factory_client = FactoryClient::new(env, factory);
         let tokens = Self::discover_tokens(env, token_in, token_out);
@@ -638,6 +727,7 @@ impl DexAggregator {
                     &current_token,
                     &next_token,
                     current_amount,
+                    skip_paused,
                 ) else {
                     continue;
                 };
@@ -790,6 +880,7 @@ impl DexAggregator {
         token_in: &Address,
         token_out: &Address,
         amount_in: i128,
+        skip_paused: bool,
     ) -> Option<RouteQuote> {
         if amount_in <= 0 {
             return None;
@@ -807,9 +898,10 @@ impl DexAggregator {
         if let Some(pool) = factory.get_pool(token_in, token_out) {
             let client = AmmPoolClient::new(env, &pool);
             // Skip a pool that cannot trade: a trap here would abort the whole
-            // search even when another route is healthy.
-            let tradeable = matches!(client.try_is_paused(), Ok(Ok(false)))
-                && matches!(client.try_is_drained(), Ok(Ok(false)));
+            // search even when another route is healthy. An empty or drained
+            // pool (draining zeroes the reserves) fails the quote itself, so
+            // only the pause flag needs a call of its own.
+            let tradeable = !skip_paused || matches!(client.try_is_paused(), Ok(Ok(false)));
             if tradeable {
                 if let Ok(Ok(out)) = client.try_get_amount_out(token_in, &amount_in) {
                     if out > best {
@@ -2308,11 +2400,13 @@ mod tests {
             let pool = amm::AmmPoolClient::new(&v.env, &direct);
             match case {
                 "paused" => pool.pause(),
+                // The state `emergency_withdraw` leaves behind.
                 "drained" => v.env.as_contract(&direct, || {
-                    v.env
-                        .storage()
-                        .instance()
-                        .set(&amm::DataKey::Drained, &true)
+                    let storage = v.env.storage().instance();
+                    storage.set(&amm::DataKey::ReserveA, &0_i128);
+                    storage.set(&amm::DataKey::ReserveB, &0_i128);
+                    storage.set(&amm::DataKey::Drained, &true);
+                    storage.set(&amm::DataKey::Paused, &true);
                 }),
                 _ => {}
             }
@@ -2323,6 +2417,82 @@ mod tests {
             assert_eq!(quote.hops.get(1).unwrap().pool, second, "{case}");
             assert!(quote.amount_out > 0, "{case}");
         }
+    }
+
+    /// `swap_best` trusts the quotes first, so it has to notice a paused pool
+    /// itself, wherever in the best route it sits.
+    #[test]
+    fn test_swap_best_routes_around_a_paused_pool() {
+        for paused_hop in ["direct", "first", "second"] {
+            let v = setup_venues();
+            let agg = DexAggregatorClient::new(&v.env, &v.agg);
+            let token_c = env_token(&v.env, &v.admin);
+            let token_d = env_token(&v.env, &v.admin);
+            // The deeper token_c route beats the shallower token_d route, and
+            // both lose to the direct pool unless it is made unattractive.
+            let c1 = add_amm_pool(&v, &v.token_a, &token_c, 100_000_000);
+            let c2 = add_amm_pool(&v, &token_c, &v.token_b, 100_000_000);
+            add_amm_pool(&v, &v.token_a, &token_d, 50_000_000);
+            add_amm_pool(&v, &token_d, &v.token_b, 50_000_000);
+            let (amount_in, best, paused) = match paused_hop {
+                // A small trade prefers the single 30 bps fee.
+                "direct" => (1_000_i128, v.pool_ab.clone(), v.pool_ab.clone()),
+                // A large one prefers depth.
+                "first" => (500_000, c1.clone(), c1.clone()),
+                _ => (500_000, c1.clone(), c2.clone()),
+            };
+            agg.set_routing_tokens(&vec![&v.env, token_c.clone(), token_d.clone()]);
+            let quote = agg.find_best_route(&v.token_a, &v.token_b, &amount_in, &2u32);
+            assert_eq!(quote.hops.get(0).unwrap().pool, best, "{paused_hop}");
+
+            amm::AmmPoolClient::new(&v.env, &paused).pause();
+            let expected = agg.find_best_route(&v.token_a, &v.token_b, &amount_in, &2u32);
+            for hop in expected.hops.iter() {
+                assert_ne!(hop.pool, paused, "{paused_hop}");
+            }
+
+            let (a_before, b_before) = (
+                balance(&v, &v.token_a, &v.trader),
+                balance(&v, &v.token_b, &v.trader),
+            );
+            let events = |name| count_events(&v.env, &v.agg, name);
+            let selected_before = events(symbol_short!("route_sel"));
+            let out = agg.swap_best(
+                &v.trader,
+                &v.token_a,
+                &v.token_b,
+                &amount_in,
+                &expected.amount_out,
+                &u64::MAX,
+            );
+            assert_eq!(events(symbol_short!("route_sel")), selected_before + 1);
+            assert_eq!(events(symbol_short!("route_exe")), 1);
+            assert_eq!(out, expected.amount_out, "{paused_hop}");
+            // The trader paid once and got the output once.
+            assert_eq!(balance(&v, &v.token_a, &v.trader), a_before - amount_in);
+            assert_eq!(balance(&v, &v.token_b, &v.trader), b_before + out);
+            assert_eq!(balance(&v, &token_c, &v.trader), 0);
+            assert_eq!(balance(&v, &token_d, &v.trader), 0);
+        }
+    }
+
+    #[test]
+    fn test_swap_best_with_only_a_paused_pool_finds_no_route() {
+        let v = setup_venues();
+        let agg = DexAggregatorClient::new(&v.env, &v.agg);
+        amm::AmmPoolClient::new(&v.env, &v.pool_ab).pause();
+        assert_eq!(
+            agg.try_swap_best(
+                &v.trader,
+                &v.token_a,
+                &v.token_b,
+                &10_000_i128,
+                &0_i128,
+                &u64::MAX
+            ),
+            Err(Ok(AggregatorError::NoRouteFound))
+        );
+        assert_eq!(balance(&v, &v.token_a, &v.trader), 1_000_000);
     }
 
     #[test]
