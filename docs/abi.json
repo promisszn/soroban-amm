@@ -3828,6 +3828,15 @@
               }
             },
             {
+              "tuple_v0": {
+                "doc": "A stranded `(trader, token, amount)` from a failed partial-fill\\n`token_in` refund in `execute_op`, kept separate from `Claimable` so it\\nnever collides with a failed `token_out` payout on the same order.",
+                "name": "ClaimableUnspent",
+                "type_": [
+                  "u64"
+                ]
+              }
+            },
+            {
               "void_v0": {
                 "doc": "Admin-settable `(min, max)` bounds for the batch window (issue #1119).\\nAbsent means `(MIN_BATCH_WINDOW_SECS, MAX_BATCH_WINDOW_SECS)`.",
                 "name": "WindowBounds"

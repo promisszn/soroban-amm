@@ -6308,10 +6308,7 @@ mod prop_tests {
         let pid = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
         gov.delegate(&delegator, &delegatee);
 
-        assert_eq!(
-            gov.get_vote_info(&pid, &delegatee),
-            VoteRecord::DidNotVote
-        );
+        assert_eq!(gov.get_vote_info(&pid, &delegatee), VoteRecord::DidNotVote);
 
         gov.vote(&delegatee, &pid, &Vote::For);
 
@@ -6322,33 +6319,26 @@ mod prop_tests {
 
     #[test]
     fn test_zero_lp_delegatee_vote_records_against_and_abstain() {
-        let s = setup_prop_env();
-        let gov = GovernanceClient::new(&s.env, &s.gov_addr);
-        let lp = token::LpTokenClient::new(&s.env, &s.lp_addr);
+        // A fresh setup per choice: voting locks the delegator's LP.
+        for (choice, expected) in [
+            (Vote::Against, VoteRecord::VotedAgainst),
+            (Vote::Abstain, VoteRecord::VotedAbstain),
+        ] {
+            let s = setup_prop_env();
+            let gov = GovernanceClient::new(&s.env, &s.gov_addr);
+            let delegator = Address::generate(&s.env);
+            let delegatee = Address::generate(&s.env);
+            token::LpTokenClient::new(&s.env, &s.lp_addr).mint(&delegator, &1_000);
+            s.env.ledger().with_mut(|l| {
+                l.sequence_number = 10;
+                l.timestamp = 10_000;
+            });
 
-        let delegator = Address::generate(&s.env);
-        let delegatee = Address::generate(&s.env);
-        lp.mint(&delegator, &1_000);
-
-        s.env.ledger().with_mut(|l| {
-            l.sequence_number = 10;
-            l.timestamp = 10_000;
-        });
-
-        let pid_against = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
-        gov.delegate(&delegator, &delegatee);
-        gov.vote(&delegatee, &pid_against, &Vote::Against);
-        assert_eq!(
-            gov.get_vote_info(&pid_against, &delegatee),
-            VoteRecord::VotedAgainst
-        );
-
-        let pid_abstain = gov.propose(&delegator, &ProposalKind::UpdateFee(60));
-        gov.vote(&delegatee, &pid_abstain, &Vote::Abstain);
-        assert_eq!(
-            gov.get_vote_info(&pid_abstain, &delegatee),
-            VoteRecord::VotedAbstain
-        );
+            let pid = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
+            gov.delegate(&delegator, &delegatee);
+            gov.vote(&delegatee, &pid, &choice);
+            assert_eq!(gov.get_vote_info(&pid, &delegatee), expected);
+        }
     }
 
     #[test]
