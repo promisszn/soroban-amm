@@ -795,7 +795,12 @@ impl Staking {
             return Err(StakingError::Paused);
         }
         staker.require_auth();
-        if amount <= 0 && lock_duration_secs == 0 {
+        // A negative amount would skip the transfer below and still be written
+        // to the position, wiping `TotalEffectiveStaked` (#1649).
+        if amount < 0 {
+            return Err(StakingError::InvalidAmount);
+        }
+        if amount == 0 && lock_duration_secs == 0 {
             return Err(StakingError::NothingToStake);
         }
 
@@ -981,15 +986,35 @@ impl Staking {
         let pool_addr = env.current_contract_address();
         SepTokenClient::new(&env, &lp_token).transfer(&pool_addr, &staker, &amount);
 
-        let boost: i128 = env
+        // The lock check above guarantees any lock has expired, so what is left
+        // earns `min_boost`, whatever boost is still stored because no keeper
+        // called `settle_boost` yet. `TotalEffectiveStaked` still holds the
+        // stored boost, so that is what comes out of it (#1650).
+        let (min_boost, _) = Self::_boost_bounds(&env);
+        let key_boost = DataKey::BoostMultiplier(staker.clone());
+        let stored_boost: i128 = env
             .storage()
             .persistent()
-            .get(&DataKey::BoostMultiplier(staker.clone()))
-            .unwrap_or(MIN_BOOST);
+            .get(&key_boost)
+            .unwrap_or(min_boost);
 
-        let old_effective = Self::_effective_amount(staked_amount, boost);
+        let old_effective = Self::_effective_amount(staked_amount, stored_boost);
         let new_staked = staked_amount - amount;
-        let new_effective = Self::_effective_amount(new_staked, boost);
+        let new_effective = Self::_effective_amount(new_staked, min_boost);
+
+        if stored_boost != min_boost || new_staked == 0 {
+            env.storage().persistent().set(&key_boost, &min_boost);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key_boost, MIN_TTL, BUMP_TO);
+        }
+        if new_staked == 0 {
+            let key_lock = DataKey::LockExpiry(staker.clone());
+            env.storage().persistent().set(&key_lock, &0u64);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key_lock, MIN_TTL, BUMP_TO);
+        }
 
         let key_amount = DataKey::StakerAmount(staker.clone());
         env.storage().persistent().set(&key_amount, &new_staked);
@@ -4647,6 +4672,110 @@ mod tests {
 
     fn advance_time(env: &Env, secs: u64) {
         env.ledger().with_mut(|l| l.timestamp += secs);
+    }
+
+    // ── #1649: negative stake amounts ────────────────────────────────────────
+
+    #[test]
+    fn test_negative_stake_amounts_are_rejected_and_change_nothing() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, staker, staking) = setup(&env);
+        staking.stake(&staker, &1_000);
+        let attacker = Address::generate(&env);
+
+        for result in [
+            staking.try_stake_locked(&attacker, &-1_000_000, &MIN_LOCK_DURATION),
+            staking.try_lock(&attacker, &-1_000_000, &MIN_LOCK_DURATION),
+            staking.try_stake(&attacker, &-100),
+            staking.try_stake_locked(&staker, &-1, &MIN_LOCK_DURATION),
+        ] {
+            assert_eq!(result, Err(Ok(StakingError::InvalidAmount)));
+        }
+        assert_eq!(staking.get_staker_info(&attacker).staked_amount, 0);
+        assert_eq!(staking.get_staker_info(&staker).staked_amount, 1_000);
+        assert_eq!(staking.total_effective_staked(), 1_000);
+
+        // Rewards still flow to the honest staker.
+        staking.update_rewards(&admin, &500);
+        assert_eq!(staking.pending_rewards(&staker), 500);
+
+        // Zero keeps its two meanings: nothing to do, or lock what is staked.
+        assert_eq!(
+            staking.try_stake_locked(&staker, &0, &0),
+            Err(Ok(StakingError::NothingToStake))
+        );
+        staking.stake_locked(&staker, &0, &MIN_LOCK_DURATION);
+        assert_eq!(staking.get_staker_info(&staker).staked_amount, 1_000);
+    }
+
+    // ── #1650: unstaking after lock expiry without a settle_boost ────────────
+
+    /// 1_000 LP at peak boost, one reward cycle distributed, lock expired and
+    /// nobody has called `settle_boost`.
+    fn expired_unsettled_lock(env: &Env) -> (Address, Address, StakingClient<'_>) {
+        env.mock_all_auths();
+        let (admin, staker, staking) = setup(env);
+        staking.stake_locked(&staker, &1_000, &MAX_LOCK_DURATION);
+        assert_eq!(staking.total_effective_staked(), 2_500);
+        staking.update_rewards(&admin, &2_500);
+        advance_time(env, MAX_LOCK_DURATION + 1);
+        (admin, staker, staking)
+    }
+
+    #[test]
+    fn test_partial_unstake_after_expiry_decays_boost_and_keeps_earning() {
+        let env = Env::default();
+        let (admin, staker, staking) = expired_unsettled_lock(&env);
+
+        staking.unstake(&staker, &500);
+        assert_eq!(staking.total_effective_staked(), 500);
+        assert_eq!(staking.effective_staked(&staker), 500);
+        assert_eq!(
+            staking.get_staker_info(&staker).boost_multiplier,
+            BOOST_SCALE
+        );
+        assert_eq!(staking.pending_rewards(&staker), 0);
+
+        // The remaining 500 LP is the whole pool, so it earns the whole cycle.
+        staking.update_rewards(&admin, &1_000);
+        assert_eq!(staking.pending_rewards(&staker), 1_000);
+        assert_eq!(staking.claim(&staker), 1_000);
+    }
+
+    #[test]
+    fn test_partial_unstake_after_expiry_while_paused_carries_pending() {
+        let env = Env::default();
+        let (admin, staker, staking) = expired_unsettled_lock(&env);
+        let owed = staking.pending_rewards(&staker);
+        assert!(owed > 0);
+
+        staking.pause(&admin);
+        assert_eq!(staking.unstake(&staker, &500), (500, 0));
+        assert_eq!(staking.total_effective_staked(), 500);
+        assert_eq!(staking.pending_rewards(&staker), owed);
+
+        staking.unpause(&admin);
+        assert_eq!(staking.claim(&staker), owed);
+    }
+
+    #[test]
+    fn test_full_unstake_after_expiry_clears_boost_and_lock() {
+        let env = Env::default();
+        let (_admin, staker, staking) = expired_unsettled_lock(&env);
+        staking.unstake(&staker, &1_000);
+        assert_eq!(staking.total_effective_staked(), 0);
+        env.as_contract(&staking.address, || {
+            let stored = env.storage().persistent();
+            assert_eq!(
+                stored.get::<_, i128>(&DataKey::BoostMultiplier(staker.clone())),
+                Some(MIN_BOOST)
+            );
+            assert_eq!(
+                stored.get::<_, u64>(&DataKey::LockExpiry(staker.clone())),
+                Some(0)
+            );
+        });
     }
 
     // ── #1114: paused boost settlement ───────────────────────────────────────

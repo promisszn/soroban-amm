@@ -1051,7 +1051,6 @@ impl IncentiveCampaigns {
         if !Self::is_stake_based(&env, campaign_id) {
             return Err(IncentiveError::LegacyCampaign);
         }
-        Self::bump_campaign_metadata(&env, campaign_id);
         let now = env.ledger().timestamp();
         if now >= campaign.end_time {
             return Err(IncentiveError::CampaignEnded);
@@ -1122,7 +1121,6 @@ impl IncentiveCampaigns {
         if !Self::is_stake_based(&env, campaign_id) {
             return Err(IncentiveError::LegacyCampaign);
         }
-        Self::bump_campaign_metadata(&env, campaign_id);
 
         let position_key = DataKey::StakePosition(campaign_id, provider.clone());
         let mut position: StakePosition = env
@@ -1214,7 +1212,6 @@ impl IncentiveCampaigns {
         if !Self::is_stake_based(&env, campaign_id) {
             return Self::claim_rewards_legacy(&env, &provider, campaign_id, campaign, now);
         }
-        Self::bump_campaign_metadata(&env, campaign_id);
 
         // Cap accrual at end_time so providers can still claim earned rewards
         // after the window closes without accruing phantom future rewards.
@@ -1782,6 +1779,7 @@ impl IncentiveCampaigns {
         let key = DataKey::Campaign(campaign_id);
         let campaign = env.storage().persistent().get::<DataKey, Campaign>(&key)?;
         extend_persistent_ttl(env, &key);
+        Self::bump_campaign_metadata(env, campaign_id);
         Some(campaign)
     }
 
@@ -1853,27 +1851,25 @@ impl IncentiveCampaigns {
     }
 
     fn is_stake_based(env: &Env, campaign_id: u64) -> bool {
-        let key = DataKey::StakeBased(campaign_id);
-        if env.storage().persistent().has(&key) {
-            extend_persistent_ttl(env, &key);
-            Self::bump_campaign_metadata(env, campaign_id);
-            true
-        } else {
-            false
-        }
+        Self::bump_campaign_metadata(env, campaign_id);
+        env.storage()
+            .persistent()
+            .has(&DataKey::StakeBased(campaign_id))
     }
 
-    /// Keep per-campaign metadata entries alive alongside the campaign itself.
-    ///
-    /// `DataKey::ClaimGraceSecs(campaign_id)` is only written at creation and
-    /// read by `claim_grace` / `recover_leftover_funds`. Without this bump a
-    /// long-running campaign that is never queried through `get_claim_grace`
-    /// would let the entry expire, and `recover_leftover_funds` would read a
-    /// grace of `0` and bypass the configured claim grace window (#1652).
+    /// Keep the entries written only at creation alive as long as the campaign
+    /// is in use (#1652). Losing `StakeBased` would send a campaign down the
+    /// legacy path and trap staked LP; losing `ClaimGraceSecs` would let
+    /// `recover_leftover_funds` skip the grace period. Campaigns that predate
+    /// either entry simply do not have it.
     fn bump_campaign_metadata(env: &Env, campaign_id: u64) {
-        let grace_key = DataKey::ClaimGraceSecs(campaign_id);
-        if env.storage().persistent().has(&grace_key) {
-            extend_persistent_ttl(env, &grace_key);
+        for key in [
+            DataKey::StakeBased(campaign_id),
+            DataKey::ClaimGraceSecs(campaign_id),
+        ] {
+            if env.storage().persistent().has(&key) {
+                extend_persistent_ttl(env, &key);
+            }
         }
     }
 
@@ -5599,76 +5595,125 @@ mod tests {
     }
 
     // ── Issue #1652: campaign metadata TTL must be refreshed ────────────────
-    //
-    // `DataKey::StakeBased(id)` and `DataKey::ClaimGraceSecs(id)` were only
-    // written at creation and never extended. A campaign running longer than
-    // `BUMP_TO` ledgers would lose the stake marker (silently flipping to the
-    // legacy accounting and trapping staked LP principal) and lose the grace
-    // period (letting `recover_leftover_funds` bypass `ClaimGraceActive`).
+
+    fn metadata_ttls(env: &Env, incentives: &Address, id: u64) -> (u32, u32) {
+        env.as_contract(incentives, || {
+            let storage = env.storage().persistent();
+            (
+                storage.get_ttl(&DataKey::StakeBased(id)),
+                storage.get_ttl(&DataKey::ClaimGraceSecs(id)),
+            )
+        })
+    }
+
+    /// Keep a token's own entries out of the way while the ledger is aged.
+    /// `Balance` has the same encoding in the LP token and the Stellar asset
+    /// contract; the checkpoint keys only exist in the LP token.
+    fn keep_token_alive(env: &Env, token: &Address, holders: &[&Address]) {
+        use token::DataKey as TokenKey;
+        env.as_contract(token, || {
+            env.storage()
+                .instance()
+                .extend_ttl(2 * BUMP_TO, 2 * BUMP_TO);
+            for &holder in holders {
+                for key in [
+                    TokenKey::Balance(holder.clone()),
+                    TokenKey::CheckpointTracker(holder.clone()),
+                    TokenKey::CheckpointPage(holder.clone(), 0),
+                ] {
+                    if env.storage().persistent().has(&key) {
+                        env.storage()
+                            .persistent()
+                            .extend_ttl(&key, 2 * BUMP_TO, 2 * BUMP_TO);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Age the ledger until the entries are due for a refresh, call `touch`,
+    /// and check that both metadata entries were refreshed.
+    fn assert_refreshes_metadata(
+        env: &Env,
+        incentives: &Address,
+        id: u64,
+        name: &str,
+        touch: impl Fn(),
+    ) {
+        env.ledger()
+            .with_mut(|l| l.sequence_number += BUMP_TO - MIN_TTL + 1);
+        let (marker, grace) = metadata_ttls(env, incentives, id);
+        assert!(marker < MIN_TTL && grace < MIN_TTL, "{name}: not aged");
+        touch();
+        let (marker, grace) = metadata_ttls(env, incentives, id);
+        assert!(marker >= BUMP_TO - 1, "{name}: StakeBased TTL {marker}");
+        assert!(grace >= BUMP_TO - 1, "{name}: ClaimGraceSecs TTL {grace}");
+    }
 
     #[test]
-    fn stake_based_marker_and_grace_ttl_survive_long_running_campaign() {
+    fn campaign_metadata_outlives_bump_to_while_the_campaign_is_used() {
         let (env, incentives, pool, lp, reward, provider, gov) = setup();
+        // Only the incentives contract's own entries are under test.
+        env.ledger().with_mut(|l| l.max_entry_ttl = 100 * BUMP_TO);
         let client = IncentiveCampaignsClient::new(&env, &incentives);
         let treasury = Address::generate(&env);
-
-        // Long campaign: 1_000..(1_000 + 4 * BUMP_TO) seconds.
-        let start = 1_000u64;
-        let end = start + 4 * BUMP_TO;
+        let end = 1_000_000;
         let id = client.create_campaign_with_grace(
             &gov,
             &pool,
             &lp,
             &reward,
-            &start,
+            &1_000,
             &end,
-            &100,
-            &(100 * (end - start) as i128),
+            &1,
+            &2_000_000,
             &DEFAULT_CLAIM_GRACE_SECS,
         );
-
         client.stake(&provider, &id, &500_000);
 
-        // Advance in steps smaller than BUMP_TO, touching the campaign each
-        // step so the TTLs are refreshed.
-        let mut t = start;
-        while t < end {
-            t += BUMP_TO / 2;
-            set_time(&env, t);
-            let _ = client.get_campaign(&id);
-            let _ = client.claim_rewards(&provider, &id);
+        // Each of these alone must refresh the metadata; together the steps run
+        // far past `BUMP_TO`. The claim after each one keeps the provider's own
+        // position alive, as an active staker would.
+        let get_campaign = || {
+            client.get_campaign(&id);
+        };
+        let uses_staking = || assert!(client.uses_staking(&id));
+        let claim = || {
+            client.claim_rewards(&provider, &id);
+        };
+        let unstake = || {
+            client.unstake(&provider, &id, &100_000);
+        };
+        let stake = || {
+            client.stake(&provider, &id, &100_000);
+        };
+        let steps: [(&str, &dyn Fn()); 5] = [
+            ("get_campaign", &get_campaign),
+            ("uses_staking", &uses_staking),
+            ("claim_rewards", &claim),
+            ("unstake", &unstake),
+            ("stake", &stake),
+        ];
+        for (n, (name, touch)) in steps.into_iter().enumerate() {
+            for token in [&lp, &reward] {
+                keep_token_alive(&env, token, &[&provider, &incentives, &gov, &treasury]);
+            }
+            set_time(&env, 100_000 * (n as u64 + 1));
+            assert_refreshes_metadata(&env, &incentives, id, name, touch);
+            set_time(&env, 100_000 * (n as u64 + 1) + 50_000);
+            client.claim_rewards(&provider, &id);
         }
 
-        // Both metadata entries must still be alive and refreshed.
-        env.as_contract(&incentives, || {
-            let stake_key = DataKey::StakeBased(id);
-            let grace_key = DataKey::ClaimGraceSecs(id);
-            assert!(env.storage().persistent().has(&stake_key));
-            assert!(env.storage().persistent().has(&grace_key));
-            let stake_ttl = env.storage().persistent().get_ttl(&stake_key);
-            let grace_ttl = env.storage().persistent().get_ttl(&grace_key);
-            assert!(stake_ttl > MIN_TTL, "stake marker TTL not refreshed: {stake_ttl}");
-            assert!(grace_ttl > MIN_TTL, "grace TTL not refreshed: {grace_ttl}");
-        });
-
-        assert!(client.uses_staking(&id));
-
-        // Principal is still withdrawable.
-        client.unstake(&provider, &id, &500_000);
-        assert_eq!(client.get_stake(&id, &provider), 0);
-
-        // Grace period is still enforced after the campaign ends.
+        // The principal comes back and the grace period is still enforced.
         set_time(&env, end + 1);
+        client.unstake(&provider, &id, &500_000);
+        assert_eq!(LpTokenClient::new(&env, &lp).balance(&incentives), 0);
+        assert_eq!(client.get_claim_grace(&id), DEFAULT_CLAIM_GRACE_SECS);
         assert_eq!(
             client.try_recover_leftover_funds(&gov, &id, &treasury),
-            Err(Ok(IncentiveError::ClaimGraceActive)),
-            "claim grace must still be enforced"
+            Err(Ok(IncentiveError::ClaimGraceActive))
         );
-        assert_eq!(client.get_claim_grace(&id), DEFAULT_CLAIM_GRACE_SECS);
-
-        // Once the grace period has elapsed recovery succeeds.
         set_time(&env, end + DEFAULT_CLAIM_GRACE_SECS + 1);
-        let recovered = client.recover_leftover_funds(&gov, &id, &treasury);
-        assert!(recovered > 0);
+        assert!(client.recover_leftover_funds(&gov, &id, &treasury) > 0);
     }
 }
