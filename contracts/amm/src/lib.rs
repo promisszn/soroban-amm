@@ -1106,12 +1106,12 @@ impl AmmPool {
 
         if deviation_bps >= threshold_bps {
             let now = env.ledger().timestamp();
-            let baseline_q64 = clamp_i128(
+            let price_before = clamp_i128(
                 U256::from_u128(env, base_b as u128)
                     .shl(64)
                     .div(&U256::from_u128(env, base_a as u128)),
             );
-            let post_q64 = clamp_i128(
+            let price_after = clamp_i128(
                 U256::from_u128(env, post_reserve_b as u128)
                     .shl(64)
                     .div(&U256::from_u128(env, post_reserve_a as u128)),
@@ -1125,7 +1125,7 @@ impl AmmPool {
             soroban_amm_sdk::emit_versioned_event!(
                 env,
                 (Symbol::new(env, "circuit_break"),),
-                (baseline_q64, post_q64, deviation_bps, threshold_bps)
+                (price_before, price_after, deviation_bps, threshold_bps)
             );
 
             return Ok(true);
