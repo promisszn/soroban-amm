@@ -14271,6 +14271,21 @@
               "doc": "`register_cl_pool` was called with a `fee_bps` outside `[0, 10 000)`.",
               "name": "InvalidFeeBps",
               "value": 9
+            },
+            {
+              "doc": "A caller-supplied route is structurally invalid: too many hops, a hop\\nthat swaps a token for itself, a discontinuous hop chain, a pool paired\\nwith the wrong token pair, or a CL direction that disagrees with the\\npool's token order.",
+              "name": "InvalidRoute",
+              "value": 10
+            },
+            {
+              "doc": "`execute_route` was called with `amount_in <= 0` or `min_out < 0`.",
+              "name": "InvalidAmount",
+              "value": 11
+            },
+            {
+              "doc": "A pool call failed for a reason other than slippage.",
+              "name": "PoolCallFailed",
+              "value": 12
             }
           ],
           "doc": "",
@@ -14309,80 +14324,6 @@
               }
             }
           ]
-        }
-      },
-      {
-        "udt_struct_v0": {
-          "doc": "",
-          "fields": [
-            {
-              "doc": "",
-              "name": "active_liquidity_after",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "active_liquidity_before",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "amount_in",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "amount_in_after_fee",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "amount_out",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "effective_price",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "fee_amount",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "price_impact_bps",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "spot_price_before",
-              "type_": "i128"
-            },
-            {
-              "doc": "",
-              "name": "sqrt_price_after",
-              "type_": "u128"
-            },
-            {
-              "doc": "",
-              "name": "sqrt_price_before",
-              "type_": "u128"
-            },
-            {
-              "doc": "",
-              "name": "tick_after",
-              "type_": "i32"
-            },
-            {
-              "doc": "",
-              "name": "tick_before",
-              "type_": "i32"
-            }
-          ],
-          "lib": "",
-          "name": "PriceImpactEstimate"
         }
       },
       {
@@ -31081,6 +31022,11 @@
               "doc": "The path contains more than [`MAX_PATH_LEN`] tokens.",
               "name": "PathTooLong",
               "value": 14
+            },
+            {
+              "doc": "The path traverses the same unordered token pair (pool) more than once.\\n\\nQuotes walk each hop against live reserves without simulating the\\nintermediate reserve updates of earlier hops, so a path that revisits a\\npool would quote against stale reserves and diverge from execution.",
+              "name": "DuplicatePool",
+              "value": 15
             }
           ],
           "doc": "Errors surfaced by the router.\\n\\nEvery caller-triggerable failure path returns one of these discriminants\\ninstead of trapping, so integrators can branch on the specific reason a\\nmulti-hop route failed. Discriminants 1 and 2 follow the workspace-wide\\nconvention (`AlreadyInitialized` / `NotInitialized`); see\\n`contracts/amm/src/lib.rs` `AmmError` for the reference enum.",

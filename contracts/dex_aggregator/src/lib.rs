@@ -3,51 +3,16 @@
 //! DEX aggregator — routes trades across multiple AMM and CL pools for best execution.
 
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, vec,
-    Address, BytesN, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, vec, Address, BytesN, Env,
+    Symbol, Vec,
 };
 
-use pool_interfaces::{AmmPoolClient, ConcentratedLiquidityClient, FactoryClient};
+use pool_interfaces::{
+    AmmError, AmmPoolClient, ClError, ConcentratedLiquidityClient, FactoryClient,
+};
 
 const MIN_TTL: u32 = 172_800;
 const BUMP_TO: u32 = 518_400;
-
-#[contractclient(name = "ClPoolClient")]
-pub trait ClPoolInterface {
-    fn estimate_price_impact(
-        env: Env,
-        zero_for_one: bool,
-        amount_in: i128,
-        sqrt_price_limit_x96: u128,
-    ) -> PriceImpactEstimate;
-    fn swap(
-        env: Env,
-        sender: Address,
-        zero_for_one: bool,
-        amount_in: i128,
-        sqrt_price_limit_x96: u128,
-        min_amount_out: i128,
-        deadline: u64,
-    ) -> i128;
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PriceImpactEstimate {
-    pub amount_in: i128,
-    pub amount_in_after_fee: i128,
-    pub amount_out: i128,
-    pub fee_amount: i128,
-    pub spot_price_before: i128,
-    pub effective_price: i128,
-    pub price_impact_bps: i128,
-    pub sqrt_price_before: u128,
-    pub sqrt_price_after: u128,
-    pub tick_before: i32,
-    pub tick_after: i32,
-    pub active_liquidity_before: i128,
-    pub active_liquidity_after: i128,
-}
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -772,9 +737,7 @@ impl DexAggregator {
             if i > 0 && hops.get(i - 1).unwrap().token_out != hop.token_in {
                 return Err(AggregatorError::InvalidRoute);
             }
-            if !Self::is_registered_pool(env, &factory_client, &hop) {
-                return Err(AggregatorError::UnregisteredPool);
-            }
+            Self::validate_hop_pool(env, &factory_client, &hop)?;
         }
 
         let mut current = amount_in;
@@ -782,41 +745,37 @@ impl DexAggregator {
         for i in 0..hops.len() {
             let hop = hops.get(i).unwrap();
             let hop_min = if i == last { min_out } else { 0 };
+            // `try_swap` nests the pool's own error as `Err(Ok(_))`; every other
+            // failure (a trap, or a return value that does not decode) is an
+            // unclassified pool failure.
             current = match hop.pool_kind {
-                PoolKind::Amm => {
-                    let res = AmmPoolClient::new(env, &hop.pool).try_swap(
-                        trader,
-                        &hop.token_in,
-                        &current,
-                        &hop_min,
-                        &deadline,
-                    );
-                    match res {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(_)) => return Err(AggregatorError::SlippageExceeded),
-                        Err(_) => return Err(AggregatorError::PoolCallFailed),
+                PoolKind::Amm => match AmmPoolClient::new(env, &hop.pool).try_swap(
+                    trader,
+                    &hop.token_in,
+                    &current,
+                    &hop_min,
+                    &deadline,
+                ) {
+                    Ok(Ok(out)) => out,
+                    Err(Ok(AmmError::SlippageExceeded)) => {
+                        return Err(AggregatorError::SlippageExceeded)
                     }
-                }
-                PoolKind::Cl => {
-                    let limit = if hop.zero_for_one {
-                        Self::MIN_SQRT_PRICE + 1
-                    } else {
-                        Self::MAX_SQRT_PRICE - 1
-                    };
-                    let res = ConcentratedLiquidityClient::new(env, &hop.pool).try_swap(
-                        trader,
-                        &hop.zero_for_one,
-                        &current,
-                        &limit,
-                        &hop_min,
-                        &deadline,
-                    );
-                    match res {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(_)) => return Err(AggregatorError::SlippageExceeded),
-                        Err(_) => return Err(AggregatorError::PoolCallFailed),
+                    _ => return Err(AggregatorError::PoolCallFailed),
+                },
+                PoolKind::Cl => match ConcentratedLiquidityClient::new(env, &hop.pool).try_swap(
+                    trader,
+                    &hop.zero_for_one,
+                    &current,
+                    &Self::price_limit(hop.zero_for_one),
+                    &hop_min,
+                    &deadline,
+                ) {
+                    Ok(Ok(out)) => out,
+                    Err(Ok(ClError::SlippageExceeded)) => {
+                        return Err(AggregatorError::SlippageExceeded)
                     }
-                }
+                    _ => return Err(AggregatorError::PoolCallFailed),
+                },
             };
         }
         if current < min_out {
@@ -847,9 +806,11 @@ impl DexAggregator {
 
         if let Some(pool) = factory.get_pool(token_in, token_out) {
             let client = AmmPoolClient::new(env, &pool);
-            let paused = matches!(client.try_is_paused(), Ok(Ok(true)) | Err(_));
-            let drained = matches!(client.try_is_drained(), Ok(Ok(true)) | Err(_));
-            if !paused && !drained {
+            // Skip a pool that cannot trade: a trap here would abort the whole
+            // search even when another route is healthy.
+            let tradeable = matches!(client.try_is_paused(), Ok(Ok(false)))
+                && matches!(client.try_is_drained(), Ok(Ok(false)));
+            if tradeable {
                 if let Ok(Ok(out)) = client.try_get_amount_out(token_in, &amount_in) {
                     if out > best {
                         best = out;
@@ -927,24 +888,17 @@ impl DexAggregator {
         amount_in: i128,
     ) -> Option<(i128, bool)> {
         let client = ConcentratedLiquidityClient::new(env, pool);
-        if matches!(client.try_is_paused(), Ok(Ok(true)) | Err(_)) {
+        if !matches!(client.try_is_paused(), Ok(Ok(false))) {
             return None;
         }
         let Ok(Ok((token_a, token_b))) = client.try_get_tokens() else {
             return None;
         };
-        let matches_pair = (token_a == *token_in && token_b == *token_out)
-            || (token_a == *token_out && token_b == *token_in);
-        if !matches_pair {
+        if !Self::is_pair(&token_a, &token_b, token_in, token_out) {
             return None;
         }
         let zfo = *token_in == token_a;
-        let limit = if zfo {
-            Self::MIN_SQRT_PRICE + 1
-        } else {
-            Self::MAX_SQRT_PRICE - 1
-        };
-        match client.try_estimate_price_impact(&zfo, &amount_in, &limit) {
+        match client.try_estimate_price_impact(&zfo, &amount_in, &Self::price_limit(zfo)) {
             Ok(Ok(est)) if est.amount_out > 0 => Some((est.amount_out, zfo)),
             _ => None,
         }
@@ -973,70 +927,95 @@ impl DexAggregator {
     }
 
     fn is_cl_pool_match(info: &ClPoolInfo, token_in: &Address, token_out: &Address) -> bool {
-        (info.token_a == *token_in && info.token_b == *token_out)
-            || (info.token_a == *token_out && info.token_b == *token_in)
+        Self::is_pair(&info.token_a, &info.token_b, token_in, token_out)
     }
 
-    /// Check if a hop references a registered pool (AMM or CL).
-    /// For AMM: validates pool exists via factory.get_pool_tokens.
-    /// For CL: validates pool exists in either factory or local registry.
-    fn is_registered_pool(env: &Env, factory: &FactoryClient, hop: &RouteHop) -> bool {
+    /// Whether `{token_in, token_out}` is the pool pair `{token_a, token_b}`.
+    fn is_pair(
+        token_a: &Address,
+        token_b: &Address,
+        token_in: &Address,
+        token_out: &Address,
+    ) -> bool {
+        (token_a == token_in && token_b == token_out)
+            || (token_a == token_out && token_b == token_in)
+    }
+
+    /// Widest price limit a CL swap accepts in the given direction.
+    fn price_limit(zero_for_one: bool) -> u128 {
+        if zero_for_one {
+            Self::MIN_SQRT_PRICE + 1
+        } else {
+            Self::MAX_SQRT_PRICE - 1
+        }
+    }
+
+    /// Check that a hop's pool is registered and really trades the hop.
+    ///
+    /// A pool the factory and the local registry do not know is
+    /// `UnregisteredPool`; a known pool paired with the wrong tokens, or a CL
+    /// hop whose `zero_for_one` contradicts the pool's token order, is
+    /// `InvalidRoute`.
+    fn validate_hop_pool(
+        env: &Env,
+        factory: &FactoryClient,
+        hop: &RouteHop,
+    ) -> Result<(), AggregatorError> {
         match hop.pool_kind {
             PoolKind::Amm => {
-                // AMM pool must exist in factory and trade the hop's token pair
-                match factory.get_pool_tokens(&hop.pool) {
-                    Some((token_a, token_b)) => {
-                        (token_a == hop.token_in && token_b == hop.token_out)
-                            || (token_a == hop.token_out && token_b == hop.token_in)
-                    }
-                    None => false,
+                let (token_a, token_b) = factory
+                    .get_pool_tokens(&hop.pool)
+                    .ok_or(AggregatorError::UnregisteredPool)?;
+                if !Self::is_pair(&token_a, &token_b, &hop.token_in, &hop.token_out) {
+                    return Err(AggregatorError::InvalidRoute);
                 }
+                Ok(())
             }
             PoolKind::Cl => {
-                // CL pool can come from factory or local registry
-                // Check factory first (all fee tiers)
-                for fee_idx in 0..3 {
-                    let fee = Self::CL_FEE_TIERS[fee_idx as usize];
-                    if let Some(pool) = factory.get_cl_pool(&hop.token_in, &hop.token_out, &fee) {
-                        if pool == hop.pool {
-                            return Self::cl_direction_matches(env, &hop.pool, hop);
-                        }
-                    }
+                if !Self::is_registered_cl_pool(env, factory, hop)? {
+                    return Err(AggregatorError::UnregisteredPool);
                 }
-
-                // Check local registry
-                let cl_count: u32 = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::ClPoolCount)
-                    .unwrap_or(0);
-                for i in 0..cl_count {
-                    let info: ClPoolInfo =
-                        env.storage().instance().get(&DataKey::ClPool(i)).unwrap();
-                    if info.pool == hop.pool {
-                        if !Self::is_cl_pool_match(&info, &hop.token_in, &hop.token_out) {
-                            return false;
-                        }
-                        return Self::cl_direction_matches(env, &hop.pool, hop);
+                match ConcentratedLiquidityClient::new(env, &hop.pool).try_get_tokens() {
+                    Ok(Ok((token_a, token_b)))
+                        if Self::is_pair(&token_a, &token_b, &hop.token_in, &hop.token_out)
+                            && hop.zero_for_one == (hop.token_in == token_a) =>
+                    {
+                        Ok(())
                     }
+                    _ => Err(AggregatorError::InvalidRoute),
                 }
-
-                false
             }
         }
     }
 
-    /// Verify a CL hop's `zero_for_one` agrees with the pool's token order.
-    fn cl_direction_matches(env: &Env, pool: &Address, hop: &RouteHop) -> bool {
-        let client = ConcentratedLiquidityClient::new(env, pool);
-        match client.try_get_tokens() {
-            Ok(Ok((token_a, token_b))) => {
-                let pair_matches = (token_a == hop.token_in && token_b == hop.token_out)
-                    || (token_a == hop.token_out && token_b == hop.token_in);
-                pair_matches && hop.zero_for_one == (hop.token_in == token_a)
+    /// Whether the factory (any fee tier) or the local registry knows a CL
+    /// hop's pool. Errors when the local registry lists it for another pair.
+    fn is_registered_cl_pool(
+        env: &Env,
+        factory: &FactoryClient,
+        hop: &RouteHop,
+    ) -> Result<bool, AggregatorError> {
+        for fee in Self::CL_FEE_TIERS {
+            if factory.get_cl_pool(&hop.token_in, &hop.token_out, &fee) == Some(hop.pool.clone()) {
+                return Ok(true);
             }
-            _ => false,
         }
+
+        let cl_count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ClPoolCount)
+            .unwrap_or(0);
+        for i in 0..cl_count {
+            let info: ClPoolInfo = env.storage().instance().get(&DataKey::ClPool(i)).unwrap();
+            if info.pool == hop.pool {
+                if !Self::is_cl_pool_match(&info, &hop.token_in, &hop.token_out) {
+                    return Err(AggregatorError::InvalidRoute);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Has `(token, depth)` already been enqueued with a better or equal amount? (#363)
@@ -1149,8 +1128,10 @@ impl DexAggregator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use concentrated_liquidity::{
+        ConcentratedLiquidity, ConcentratedLiquidityClient as ClContractClient,
+    };
     use factory::{Factory, FactoryClient};
-    use pool_interfaces::{ConcentratedLiquidityClient, PoolError};
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger as _},
         token::StellarAssetClient,
@@ -2202,320 +2183,254 @@ mod tests {
     // #1643: quote_cl direction and quote_hop pool-trap guards
     // -------------------------------------------------------------------------
 
-    /// Minimal CL pool whose `token_a -> token_b` price is 10x the reverse.
-    #[contract]
-    pub struct MockClPool;
-
-    #[contractimpl]
-    impl MockClPool {
-        pub fn initialize(env: Env, token_a: Address, token_b: Address) {
-            env.storage().instance().set(&symbol_short!("ta"), &token_a);
-            env.storage().instance().set(&symbol_short!("tb"), &token_b);
-            env.storage().instance().set(&symbol_short!("paused"), &false);
-            env.storage().instance().set(&symbol_short!("liq"), &1_000_000_i128);
-        }
-
-        pub fn set_paused(env: Env, paused: bool) {
-            env.storage().instance().set(&symbol_short!("paused"), &paused);
-        }
-
-        pub fn set_liquidity(env: Env, liq: i128) {
-            env.storage().instance().set(&symbol_short!("liq"), &liq);
-        }
-
-        pub fn is_paused(env: Env) -> bool {
-            env.storage()
-                .instance()
-                .get(&symbol_short!("paused"))
-                .unwrap_or(false)
-        }
-
-        pub fn get_tokens(env: Env) -> (Address, Address) {
-            (
-                env.storage().instance().get(&symbol_short!("ta")).unwrap(),
-                env.storage().instance().get(&symbol_short!("tb")).unwrap(),
-            )
-        }
-
-        pub fn estimate_price_impact(
-            env: Env,
-            zero_for_one: bool,
-            amount_in: i128,
-            _limit: u128,
-        ) -> PriceImpactEstimate {
-            let liq: i128 = env
-                .storage()
-                .instance()
-                .get(&symbol_short!("liq"))
-                .unwrap_or(0);
-            let amount_out = if liq <= 0 {
-                0
-            } else if zero_for_one {
-                amount_in * 10
-            } else {
-                amount_in / 10
-            };
-            PriceImpactEstimate {
-                amount_in,
-                amount_in_after_fee: amount_in,
-                amount_out,
-                fee_amount: 0,
-                spot_price_before: 0,
-                effective_price: 0,
-                price_impact_bps: 0,
-                sqrt_price_before: 0,
-                sqrt_price_after: 0,
-                tick_before: 0,
-                tick_after: 0,
-                active_liquidity_before: liq,
-                active_liquidity_after: liq,
+    /// Real CL pool for `(token_a, token_b)` at 1 token_a ~= 10 token_b, with a
+    /// funded position when `liquidity` is set, registered with the aggregator.
+    fn add_cl_pool(v: &Venues, token_a: &Address, token_b: &Address, liquidity: bool) -> Address {
+        let cl_addr = v.env.register_contract(None, ConcentratedLiquidity);
+        let cl = ClContractClient::new(&v.env, &cl_addr);
+        // 1.0001^23030 ~= 10
+        cl.initialize(&v.admin, token_a, token_b, &30_i128, &23_030_i32, &10_i32);
+        if liquidity {
+            let lp = Address::generate(&v.env);
+            for t in [token_a, token_b] {
+                StellarAssetClient::new(&v.env, t).mint(&lp, &1_000_000_000_i128);
             }
-        }
-
-        pub fn swap(
-            env: Env,
-            sender: Address,
-            zero_for_one: bool,
-            amount_in: i128,
-            _limit: u128,
-            min_amount_out: i128,
-            _deadline: u64,
-        ) -> i128 {
-            let (token_a, token_b) = Self::get_tokens(env.clone());
-            let (token_in, token_out) = if zero_for_one {
-                (token_a, token_b)
-            } else {
-                (token_b, token_a)
-            };
-            let amount_out = if zero_for_one {
-                amount_in * 10
-            } else {
-                amount_in / 10
-            };
-            if amount_out < min_amount_out {
-                panic!("slippage exceeded");
-            }
-            soroban_sdk::token::TokenClient::new(&env, &token_in).transfer(
-                &sender,
-                &env.current_contract_address(),
-                &amount_in,
+            cl.mint_position(
+                &lp,
+                &20_000_i32,
+                &26_000_i32,
+                &50_000_000_i128,
+                &500_000_000_i128,
+                &0_i128,
+                &0_i128,
+                &u64::MAX,
             );
-            soroban_sdk::token::TokenClient::new(&env, &token_out).transfer(
-                &env.current_contract_address(),
-                &sender,
-                &amount_out,
-            );
-            amount_out
         }
+        DexAggregatorClient::new(&v.env, &v.agg)
+            .register_cl_pool(&cl_addr, token_a, token_b, &30_i128);
+        cl_addr
     }
 
-    fn setup_cl_venues() -> Venues {
-        let v = setup_venues();
-        let cl_pool = v.env.register_contract(None, MockClPool);
-        MockClPoolClient::new(&v.env, &cl_pool).initialize(&v.token_a, &v.token_b);
-        let agg = DexAggregatorClient::new(&v.env, &v.agg);
-        agg.register_cl_pool(&cl_pool, &v.token_a, &v.token_b, &30_i128);
-        Venues {
-            pool_ab: cl_pool,
-            ..v
+    /// AMM pool holding `reserve` of each token.
+    fn add_amm_pool(v: &Venues, token_a: &Address, token_b: &Address, reserve: i128) -> Address {
+        let factory = FactoryClient::new(&v.env, &v.factory);
+        factory.create_pool(&v.admin, token_a, token_b, &2_i128, &None);
+        let pool = factory.get_pool(token_a, token_b).unwrap();
+        if reserve > 0 {
+            let lp = Address::generate(&v.env);
+            for t in [token_a, token_b] {
+                StellarAssetClient::new(&v.env, t).mint(&lp, &reserve);
+            }
+            amm::AmmPoolClient::new(&v.env, &pool).add_liquidity(
+                &lp,
+                &reserve,
+                &reserve,
+                &0,
+                &u64::MAX,
+            );
+        }
+        pool
+    }
+
+    fn balance(v: &Venues, token: &Address, who: &Address) -> i128 {
+        soroban_sdk::token::TokenClient::new(&v.env, token).balance(who)
+    }
+
+    fn hop(pool: &Address, kind: PoolKind, a: &Address, b: &Address) -> RouteHop {
+        RouteHop {
+            pool: pool.clone(),
+            pool_kind: kind,
+            token_in: a.clone(),
+            token_out: b.clone(),
+            zero_for_one: true,
         }
     }
 
     #[test]
     fn test_quote_cl_uses_token_direction_not_larger_raw_amount() {
-        let v = setup_cl_venues();
+        let v = setup_venues();
         let agg = DexAggregatorClient::new(&v.env, &v.agg);
+        // A pair only the CL pool trades, so no AMM quote can win instead.
+        let token_c = env_token(&v.env, &v.admin);
+        let token_d = env_token(&v.env, &v.admin);
+        let cl = add_cl_pool(&v, &token_c, &token_d, true);
+        StellarAssetClient::new(&v.env, &token_d).mint(&v.trader, &100_000_i128);
 
-        // token_b -> token_a must quote zero_for_one = false and the true
-        // token_a output (amount_in / 10), not the larger token_b-denominated
-        // amount produced by the reverse direction.
-        let quote = agg.find_best_route(&v.token_b, &v.token_a, &1_000_i128, &1u32);
+        // Selling 10_000 token_d is worth ~1_000 token_c. The opposite direction
+        // would give ~100_000, which used to win on size alone.
+        let quote = agg.find_best_route(&token_d, &token_c, &10_000_i128, &1u32);
+        assert_eq!(quote.hops.len(), 1);
         let hop = quote.hops.get(0).unwrap();
+        assert_eq!(hop.pool, cl);
         assert_eq!(hop.pool_kind, PoolKind::Cl);
         assert!(!hop.zero_for_one);
-        assert_eq!(quote.amount_out, 100);
-
-        let token_a = soroban_sdk::token::TokenClient::new(&v.env, &v.token_a);
-        let token_b = soroban_sdk::token::TokenClient::new(&v.env, &v.token_b);
-        let b_before = token_b.balance(&v.trader);
-        let a_before = token_a.balance(&v.trader);
+        assert!(
+            (950..=1_000).contains(&quote.amount_out),
+            "unexpected quote {}",
+            quote.amount_out
+        );
 
         let out = agg.swap_best(
             &v.trader,
-            &v.token_b,
-            &v.token_a,
-            &1_000_i128,
-            &0_i128,
+            &token_d,
+            &token_c,
+            &10_000_i128,
+            &quote.amount_out,
             &u64::MAX,
         );
-        assert_eq!(out, 100);
-        assert_eq!(token_b.balance(&v.trader), b_before - 1_000);
-        assert_eq!(token_a.balance(&v.trader), a_before + 100);
+        assert_eq!(out, quote.amount_out);
+        assert_eq!(balance(&v, &token_d, &v.trader), 90_000);
+        assert_eq!(balance(&v, &token_c, &v.trader), out);
+
+        // The other direction still quotes zero_for_one.
+        let quote = agg.find_best_route(&token_c, &token_d, &100_i128, &1u32);
+        assert!(quote.hops.get(0).unwrap().zero_for_one);
     }
 
     #[test]
-    fn test_find_best_route_skips_empty_or_paused_direct_amm_pool() {
-        let v = setup_venues();
-        let env = &v.env;
-        let factory = FactoryClient::new(env, &v.factory);
-        let agg = DexAggregatorClient::new(env, &v.agg);
+    fn test_find_best_route_skips_unusable_direct_amm_pool() {
+        // Empty, paused and drained direct pools must all be skipped in favour
+        // of the funded token_a -> token_c -> token_b route.
+        for case in ["empty", "paused", "drained"] {
+            let v = setup_venues();
+            let agg = DexAggregatorClient::new(&v.env, &v.agg);
+            let token_c = env_token(&v.env, &v.admin);
+            let token_d = env_token(&v.env, &v.admin);
+            let (token_in, direct) = if case == "empty" {
+                (token_d.clone(), add_amm_pool(&v, &token_d, &v.token_b, 0))
+            } else {
+                (v.token_a.clone(), v.pool_ab.clone())
+            };
+            let first = add_amm_pool(&v, &token_in, &token_c, 1_000_000);
+            let second = add_amm_pool(&v, &token_c, &v.token_b, 1_000_000);
+            agg.set_routing_tokens(&vec![&v.env, token_c.clone()]);
 
-        // Drain the direct A->B pool by removing all liquidity.
-        let lp = Address::generate(env);
-        let pool = amm::AmmPoolClient::new(env, &v.pool_ab);
-        let info = pool.get_info();
-        pool.remove_liquidity(&lp, &info.total_supply, &0, &0, &u64::MAX);
+            let pool = amm::AmmPoolClient::new(&v.env, &direct);
+            match case {
+                "paused" => pool.pause(),
+                "drained" => v.env.as_contract(&direct, || {
+                    v.env
+                        .storage()
+                        .instance()
+                        .set(&amm::DataKey::Drained, &true)
+                }),
+                _ => {}
+            }
 
-        // Funded 2-hop A -> C -> B alternative.
-        let token_c = env_token(env, &v.admin);
-        factory.create_pool(&v.admin, &v.token_a, &token_c, &2_i128, &None);
-        factory.create_pool(&v.admin, &token_c, &v.token_b, &2_i128, &None);
-        let lp2 = Address::generate(env);
-        for t in [&v.token_a, &token_c, &v.token_b] {
-            StellarAssetClient::new(env, t).mint(&lp2, &10_000_000_i128);
+            let quote = agg.find_best_route(&token_in, &v.token_b, &10_000_i128, &2u32);
+            assert_eq!(quote.hops.len(), 2, "{case}");
+            assert_eq!(quote.hops.get(0).unwrap().pool, first, "{case}");
+            assert_eq!(quote.hops.get(1).unwrap().pool, second, "{case}");
+            assert!(quote.amount_out > 0, "{case}");
         }
-        for (x, y) in [(&v.token_a, &token_c), (&token_c, &v.token_b)] {
-            let p = factory.get_pool(x, y).unwrap();
-            amm::AmmPoolClient::new(env, &p).add_liquidity(
-                &lp2,
-                &1_000_000,
-                &1_000_000,
-                &0,
-                &u64::MAX,
-            );
-        }
-        agg.set_routing_tokens(&vec![env, token_c.clone()]);
-
-        let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &2u32);
-        assert_eq!(quote.hops.len(), 2);
-        assert!(quote.amount_out > 0);
-
-        // Now pause the direct pool instead of draining it.
-        let v2 = setup_venues();
-        let agg2 = DexAggregatorClient::new(&v2.env, &v2.agg);
-        let factory2 = FactoryClient::new(&v2.env, &v2.factory);
-        amm::AmmPoolClient::new(&v2.env, &v2.pool_ab).pause(&v2.admin);
-        let token_c2 = env_token(&v2.env, &v2.admin);
-        factory2.create_pool(&v2.admin, &v2.token_a, &token_c2, &2_i128, &None);
-        factory2.create_pool(&v2.admin, &token_c2, &v2.token_b, &2_i128, &None);
-        let lp3 = Address::generate(&v2.env);
-        for t in [&v2.token_a, &token_c2, &v2.token_b] {
-            StellarAssetClient::new(&v2.env, t).mint(&lp3, &10_000_000_i128);
-        }
-        for (x, y) in [(&v2.token_a, &token_c2), (&token_c2, &v2.token_b)] {
-            let p = factory2.get_pool(x, y).unwrap();
-            amm::AmmPoolClient::new(&v2.env, &p).add_liquidity(
-                &lp3,
-                &1_000_000,
-                &1_000_000,
-                &0,
-                &u64::MAX,
-            );
-        }
-        agg2.set_routing_tokens(&vec![&v2.env, token_c2.clone()]);
-        let quote2 = agg2.find_best_route(&v2.token_a, &v2.token_b, &10_000_i128, &2u32);
-        assert_eq!(quote2.hops.len(), 2);
-        assert!(quote2.amount_out > 0);
     }
 
     #[test]
     fn test_find_best_route_skips_paused_or_empty_cl_pool() {
-        let v = setup_cl_venues();
-        let agg = DexAggregatorClient::new(&v.env, &v.agg);
-        let cl = MockClPoolClient::new(&v.env, &v.pool_ab);
+        for paused in [true, false] {
+            let v = setup_venues();
+            let agg = DexAggregatorClient::new(&v.env, &v.agg);
+            // Funded, this pool beats the 1:1 AMM pool; `paused` keeps it
+            // funded, the other case leaves it without liquidity.
+            let cl = add_cl_pool(&v, &v.token_a, &v.token_b, paused);
+            if paused {
+                let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &1u32);
+                assert_eq!(quote.hops.get(0).unwrap().pool, cl);
+                ClContractClient::new(&v.env, &cl).pause(&v.admin);
+            }
 
-        // Paused CL pool: AMM pool must be selected.
-        cl.set_paused(&true);
-        let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &1u32);
-        let hop = quote.hops.get(0).unwrap();
-        assert_eq!(hop.pool_kind, PoolKind::Amm);
-
-        // Zero-liquidity CL pool: AMM pool must be selected.
-        cl.set_paused(&false);
-        cl.set_liquidity(&0_i128);
-        let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &1u32);
-        let hop = quote.hops.get(0).unwrap();
-        assert_eq!(hop.pool_kind, PoolKind::Amm);
+            let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &1u32);
+            assert_eq!(quote.hops.get(0).unwrap().pool, v.pool_ab);
+        }
     }
 
     // -------------------------------------------------------------------------
     // #1644: execute_route / execute_hops validation
     // -------------------------------------------------------------------------
 
+    /// Submit a caller-built route and check it fails without moving tokens.
+    fn assert_route_rejected(v: &Venues, hops: Vec<RouteHop>, expected: AggregatorError) {
+        let agg = DexAggregatorClient::new(&v.env, &v.agg);
+        let before = (
+            balance(v, &v.token_a, &v.trader),
+            balance(v, &v.token_b, &v.trader),
+        );
+        let route = RouteQuote {
+            amount_out: i128::MAX,
+            hops,
+        };
+        assert_eq!(
+            agg.try_execute_route(&route, &v.trader, &10_000_i128, &0_i128, &u64::MAX),
+            Err(Ok(expected))
+        );
+        let after = (
+            balance(v, &v.token_a, &v.trader),
+            balance(v, &v.token_b, &v.trader),
+        );
+        assert_eq!(before, after);
+    }
+
     #[test]
     fn test_execute_route_rejects_discontinuous_hops() {
         let v = setup_venues();
-        let agg = DexAggregatorClient::new(&v.env, &v.agg);
         let token_c = env_token(&v.env, &v.admin);
         let token_d = env_token(&v.env, &v.admin);
-        let factory = FactoryClient::new(&v.env, &v.factory);
-        factory.create_pool(&v.admin, &token_c, &token_d, &2_i128, &None);
-        let pool_cd = factory.get_pool(&token_c, &token_d).unwrap();
-        let lp = Address::generate(&v.env);
-        for t in [&token_c, &token_d] {
-            StellarAssetClient::new(&v.env, t).mint(&lp, &10_000_000_i128);
-        }
-        amm::AmmPoolClient::new(&v.env, &pool_cd).add_liquidity(
-            &lp,
-            &1_000_000,
-            &1_000_000,
-            &0,
-            &u64::MAX,
-        );
+        let pool_cd = add_amm_pool(&v, &token_c, &token_d, 1_000_000);
 
-        let route = RouteQuote {
-            amount_out: 1_000,
-            hops: vec![
-                &v.env,
-                RouteHop {
-                    pool: v.pool_ab,
-                    pool_kind: PoolKind::Amm,
-                    token_in: v.token_a.clone(),
-                    token_out: v.token_b.clone(),
-                    zero_for_one: true,
-                },
-                RouteHop {
-                    pool: pool_cd,
-                    pool_kind: PoolKind::Amm,
-                    token_in: token_c.clone(),
-                    token_out: token_d.clone(),
-                    zero_for_one: true,
-                },
-            ],
-        };
+        let hops = vec![
+            &v.env,
+            hop(&v.pool_ab, PoolKind::Amm, &v.token_a, &v.token_b),
+            hop(&pool_cd, PoolKind::Amm, &token_c, &token_d),
+        ];
+        assert_route_rejected(&v, hops, AggregatorError::InvalidRoute);
+    }
 
-        let token_a = soroban_sdk::token::TokenClient::new(&v.env, &v.token_a);
-        let before = token_a.balance(&v.trader);
-        let res = agg.try_execute_route(&route, &v.trader, &10_000_i128, &0_i128, &u64::MAX);
-        assert_eq!(res, Err(Ok(AggregatorError::InvalidRoute)));
-        assert_eq!(token_a.balance(&v.trader), before);
+    #[test]
+    fn test_execute_route_rejects_same_token_hop_and_too_many_hops() {
+        let v = setup_venues();
+        let same = hop(&v.pool_ab, PoolKind::Amm, &v.token_a, &v.token_a);
+        assert_route_rejected(&v, vec![&v.env, same], AggregatorError::InvalidRoute);
+
+        DexAggregatorClient::new(&v.env, &v.agg).set_max_hops(&1u32);
+        let there_and_back = vec![
+            &v.env,
+            hop(&v.pool_ab, PoolKind::Amm, &v.token_a, &v.token_b),
+            hop(&v.pool_ab, PoolKind::Amm, &v.token_b, &v.token_a),
+        ];
+        assert_route_rejected(&v, there_and_back, AggregatorError::InvalidRoute);
     }
 
     #[test]
     fn test_execute_route_rejects_registered_pool_with_wrong_pair() {
         let v = setup_venues();
-        let agg = DexAggregatorClient::new(&v.env, &v.agg);
         let token_c = env_token(&v.env, &v.admin);
-        let factory = FactoryClient::new(&v.env, &v.factory);
-        factory.create_pool(&v.admin, &v.token_a, &token_c, &2_i128, &None);
-        let pool_ac = factory.get_pool(&v.token_a, &token_c).unwrap();
+        let pool_ac = add_amm_pool(&v, &v.token_a, &token_c, 1_000_000);
+        let cl_ac = add_cl_pool(&v, &v.token_a, &token_c, true);
 
-        // Registered pool, but paired with the wrong token_out.
-        let route = RouteQuote {
-            amount_out: 1_000,
-            hops: vec![
-                &v.env,
-                RouteHop {
-                    pool: pool_ac,
-                    pool_kind: PoolKind::Amm,
-                    token_in: v.token_a.clone(),
-                    token_out: v.token_b.clone(),
-                    zero_for_one: true,
-                },
-            ],
-        };
-        let res = agg.try_execute_route(&route, &v.trader, &10_000_i128, &0_i128, &u64::MAX);
-        assert_eq!(res, Err(Ok(AggregatorError::UnregisteredPool)));
+        for (pool, kind) in [(&pool_ac, PoolKind::Amm), (&cl_ac, PoolKind::Cl)] {
+            let hops = vec![&v.env, hop(pool, kind, &v.token_a, &v.token_b)];
+            assert_route_rejected(&v, hops, AggregatorError::InvalidRoute);
+        }
+
+        // A pool nobody registered is still reported as such.
+        let unknown = Address::generate(&v.env);
+        for kind in [PoolKind::Amm, PoolKind::Cl] {
+            let hops = vec![&v.env, hop(&unknown, kind, &v.token_a, &v.token_b)];
+            assert_route_rejected(&v, hops, AggregatorError::UnregisteredPool);
+        }
+    }
+
+    #[test]
+    fn test_execute_route_rejects_inverted_cl_direction() {
+        let v = setup_venues();
+        let cl = add_cl_pool(&v, &v.token_a, &v.token_b, true);
+        let mut forward = hop(&cl, PoolKind::Cl, &v.token_a, &v.token_b);
+        forward.zero_for_one = false;
+        let mut reverse = hop(&cl, PoolKind::Cl, &v.token_b, &v.token_a);
+        reverse.zero_for_one = true;
+        for inverted in [forward, reverse] {
+            assert_route_rejected(&v, vec![&v.env, inverted], AggregatorError::InvalidRoute);
+        }
     }
 
     #[test]
@@ -2524,35 +2439,50 @@ mod tests {
         let agg = DexAggregatorClient::new(&v.env, &v.agg);
         let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &2u32);
 
-        assert_eq!(
-            agg.try_execute_route(&quote, &v.trader, &0_i128, &0_i128, &u64::MAX),
-            Err(Ok(AggregatorError::InvalidAmount))
-        );
-        assert_eq!(
-            agg.try_execute_route(&quote, &v.trader, &-1_i128, &0_i128, &u64::MAX),
-            Err(Ok(AggregatorError::InvalidAmount))
-        );
-        assert_eq!(
-            agg.try_execute_route(&quote, &v.trader, &10_000_i128, &-1_i128, &u64::MAX),
-            Err(Ok(AggregatorError::InvalidAmount))
-        );
+        for (amount_in, min_out) in [(0_i128, 0_i128), (-1, 0), (10_000, -1)] {
+            assert_eq!(
+                agg.try_execute_route(&quote, &v.trader, &amount_in, &min_out, &u64::MAX),
+                Err(Ok(AggregatorError::InvalidAmount))
+            );
+        }
     }
 
     #[test]
-    fn test_execute_route_maps_pool_slippage_to_error() {
+    fn test_execute_route_maps_pool_errors() {
         let v = setup_venues();
         let agg = DexAggregatorClient::new(&v.env, &v.agg);
-        let quote = agg.find_best_route(&v.token_a, &v.token_b, &10_000_i128, &2u32);
+        let cl = add_cl_pool(&v, &v.token_a, &v.token_b, true);
 
-        // Demand far more output than the pool can deliver.
-        let res = agg.try_execute_route(
-            &quote,
-            &v.trader,
-            &10_000_i128,
-            &1_000_000_000_i128,
-            &u64::MAX,
-        );
-        assert_eq!(res, Err(Ok(AggregatorError::SlippageExceeded)));
+        for (pool, kind) in [(&v.pool_ab, PoolKind::Amm), (&cl, PoolKind::Cl)] {
+            // An overstated quote gets past the up-front `amount_out < min_out`
+            // check, so it is the pool that rejects the minimum.
+            let route = RouteQuote {
+                amount_out: i128::MAX,
+                hops: vec![&v.env, hop(pool, kind.clone(), &v.token_a, &v.token_b)],
+            };
+            assert_eq!(
+                agg.try_execute_route(
+                    &route,
+                    &v.trader,
+                    &10_000_i128,
+                    &1_000_000_000_i128,
+                    &u64::MAX
+                ),
+                Err(Ok(AggregatorError::SlippageExceeded))
+            );
+
+            // Any other pool rejection is not slippage.
+            if kind == PoolKind::Amm {
+                amm::AmmPoolClient::new(&v.env, pool).pause();
+            } else {
+                ClContractClient::new(&v.env, pool).pause(&v.admin);
+            }
+            assert_eq!(
+                agg.try_execute_route(&route, &v.trader, &10_000_i128, &0_i128, &u64::MAX),
+                Err(Ok(AggregatorError::PoolCallFailed))
+            );
+        }
+        assert_eq!(balance(&v, &v.token_a, &v.trader), 1_000_000);
     }
 
     // -------------------------------------------------------------------------

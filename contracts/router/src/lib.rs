@@ -1232,7 +1232,8 @@ mod tests {
         let in_before = token_in.balance(&s.trader);
         let out = router.swap_exact_in(&s.trader, &path, &amount_in, &quoted_out, &u64::MAX);
         assert_eq!(out, quoted_out);
-        assert_eq!(token_in.balance(&s.trader), in_before - amount_in);
+        // The route ends in the token it started from.
+        assert_eq!(token_in.balance(&s.trader), in_before - amount_in + out);
 
         // Exact-out on the same triangular route matches its quote too.
         let amount_out = 1_000_i128;

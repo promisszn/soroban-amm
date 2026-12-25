@@ -5,7 +5,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
-    Symbol, U256, Vec,
+    Symbol, Vec, U256,
 };
 
 use pool_interfaces::{AmmPoolClient, ConcentratedLiquidityClient, FactoryClient};
@@ -813,7 +813,7 @@ impl BatchRouter {
             Self::isqrt(o.amount_a * o.amount_b)
         } else {
             // Mirrors amm::compute_liquidity_mint's zero-reserve guard
-            // (contracts/amm/src/lib.rs:3654-3656): dividing by a drained
+            // dividing by a drained
             // reserve would trap instead of returning a typed error.
             if state.reserve_a <= 0 || state.reserve_b <= 0 {
                 return Err(BatchRouterError::PoolDrained);
@@ -840,7 +840,7 @@ impl BatchRouter {
             return Err(BatchRouterError::SlippageExceeded);
         }
         // Mirrors amm::compute_liquidity_amounts_used
-        // (contracts/amm/src/lib.rs:3598-3637): on a non-initial deposit only
+        // : on a non-initial deposit only
         // the pro-rata `used_a`/`used_b` stay in the pool and the excess is
         // refunded, so crediting the full `amount_a`/`amount_b` would overstate
         // the reserves for every later op in the batch.
@@ -848,8 +848,8 @@ impl BatchRouter {
             (o.amount_a, o.amount_b)
         } else {
             (
-                Self::ceil_div_mul(shares, state.reserve_a, state.total_shares),
-                Self::ceil_div_mul(shares, state.reserve_b, state.total_shares),
+                Self::ceil_mul_div(env, shares, state.reserve_a, state.total_shares),
+                Self::ceil_mul_div(env, shares, state.reserve_b, state.total_shares),
             )
         };
         state.reserve_a += used_a;
@@ -912,18 +912,17 @@ impl BatchRouter {
 
     /// `ceil(a * b / d)` for non-negative `a`, `b` and positive `d`, falling
     /// back to `U256` when the intermediate product overflows `i128`. Mirrors
-    /// `amm::compute_liquidity_amounts_used` (contracts/amm/src/lib.rs:3621-3637).
-    fn ceil_div_mul(a: i128, b: i128, d: i128) -> i128 {
-        match a.checked_mul(b) {
-            Some(prod) => (prod + d - 1) / d,
-            None => {
-                let prod = U256::from_u128(a as u128) * U256::from_u128(b as u128);
-                let denom = U256::from_u128(d as u128);
-                let one = U256::from_u128(1);
-                let q = (prod + denom - one) / denom;
-                q.to_u128() as i128
-            }
+    /// `amm::ceil_share_backing`, whose result never exceeds the deposit.
+    fn ceil_mul_div(env: &Env, a: i128, b: i128, d: i128) -> i128 {
+        if let Some(rounded) = a.checked_mul(b).and_then(|p| p.checked_add(d - 1)) {
+            return rounded / d;
         }
+        U256::from_u128(env, a as u128)
+            .mul(&U256::from_u128(env, b as u128))
+            .add(&U256::from_u128(env, (d - 1) as u128))
+            .div(&U256::from_u128(env, d as u128))
+            .to_u128()
+            .expect("share backing is bounded by input amount") as i128
     }
 
     /// Integer square root (Newton's method), mirroring `AmmPool::sqrt`.
@@ -1988,7 +1987,48 @@ mod tests {
             client.try_validate_batch(&ops, &deadline),
             Err(Ok(BatchRouterError::InsufficientShares))
         );
-        assert!(client.try_execute_batch(&provider, &ops, &deadline).is_err());
+        assert!(client
+            .try_execute_batch(&provider, &ops, &deadline)
+            .is_err());
+    }
+
+    // ── Regression: zero reserve with shares outstanding (#1642) ──
+
+    #[test]
+    fn test_add_liquidity_with_zero_reserve_returns_typed_error() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let factory_addr = setup_env_and_factory(&env);
+        let (_, _, pool, _) = setup_pool(&env, &factory_addr);
+        env.as_contract(&pool, || {
+            env.storage()
+                .instance()
+                .set(&amm::DataKey::ReserveA, &0_i128);
+        });
+
+        let client = deploy_router(&env, &factory_addr);
+        let ops = vec![&env, add_op(&pool, 10_000, 10_000, 0)];
+        assert_eq!(
+            client.try_simulate_batch(&ops),
+            Err(Ok(BatchRouterError::PoolDrained))
+        );
+    }
+
+    #[test]
+    fn test_ceil_mul_div_rounds_up_and_survives_i128_overflow() {
+        let env = Env::default();
+        assert_eq!(BatchRouter::ceil_mul_div(&env, 10, 10, 10), 10);
+        assert_eq!(BatchRouter::ceil_mul_div(&env, 10, 10, 9), 12);
+        assert_eq!(BatchRouter::ceil_mul_div(&env, 0, 10, 9), 0);
+        // The product (and product + divisor) no longer fit in i128.
+        assert_eq!(
+            BatchRouter::ceil_mul_div(&env, i128::MAX, 10, 10),
+            i128::MAX
+        );
+        assert_eq!(
+            BatchRouter::ceil_mul_div(&env, i128::MAX, 1, 2),
+            i128::MAX / 2 + 1
+        );
     }
 
     // ── Regression: CL batches must be accepted (bug #1) ──────────
