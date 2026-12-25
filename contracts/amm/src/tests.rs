@@ -4203,6 +4203,116 @@ fn test_circuit_breaker_slippage_failure_does_not_trip_pool() {
     assert!(!amm.is_paused());
 }
 
+#[test]
+fn test_circuit_breaker_high_reserve_10e20_overflow_regression_1627() {
+    let ts = setup_pool(30);
+    let env = &ts.env;
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 200;
+        li.timestamp = 5_000;
+    });
+    let amm = AmmPoolClient::new(env, &ts.amm_addr);
+    let ta_sac = StellarAssetClient::new(env, &ts.ta_addr);
+    let tb_sac = StellarAssetClient::new(env, &ts.tb_addr);
+
+    // 500 bps (5%) threshold.
+    amm.set_circuit_breaker_config(&500_i128, &600_u64);
+
+    let r_1e20: i128 = 100_000_000_000_000_000_000; // 10^20 > 2^64
+    ta_sac.mint(&ts.amm_addr, &r_1e20);
+    tb_sac.mint(&ts.amm_addr, &r_1e20);
+    env.as_contract(&ts.amm_addr, || {
+        env.storage().instance().set(&DataKey::ReserveA, &r_1e20);
+        env.storage().instance().set(&DataKey::ReserveB, &r_1e20);
+        env.storage().instance().set(&DataKey::TotalShares, &r_1e20);
+    });
+
+    // Sub-threshold swap on 10^20 : 10^20 pool succeeds (panicked on `10^20 << 64` before fix).
+    let trader = Address::generate(env);
+    ta_sac.mint(&trader, &1_000_000_000_000_i128);
+    let out_ok = Swap::new(&amm, &trader, &ts.ta_addr, 1_000_000_000_000).execute();
+    assert!(out_ok > 0);
+    assert!(!amm.is_paused());
+
+    // Threshold-breaching move (~9.3% >= 5%) on 10^20 : 10^20 pool trips cleanly without overflow.
+    let tripped = env.as_contract(&ts.amm_addr, || {
+        AmmPool::check_circuit_breaker(env, 105_000_000_000_000_000_000, 95_238_095_238_095_238_095)
+            .unwrap()
+    });
+    assert!(tripped);
+    assert!(amm.is_paused());
+    assert!(amm.get_circuit_breaker_config().tripped);
+    assert!(amm.is_paused());
+    assert!(amm.get_circuit_breaker_config().tripped);
+}
+
+#[test]
+fn test_circuit_breaker_extreme_price_ratio_sign_wrap_regression_1627() {
+    let ts = setup_pool(0);
+    let env = &ts.env;
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 201;
+        li.timestamp = 6_000;
+    });
+    let amm = AmmPoolClient::new(env, &ts.amm_addr);
+    let ta_sac = StellarAssetClient::new(env, &ts.ta_addr);
+    let tb_sac = StellarAssetClient::new(env, &ts.tb_addr);
+
+    // 500 bps (5%) threshold.
+    amm.set_circuit_breaker_config(&500_i128, &600_u64);
+
+    // reserve_b / reserve_a = 10^18 < 2^63? Use 10^19 > 2^63 so Q64 > i128::MAX:
+    // reserve_a = 10_000, reserve_b = 10^23 -> ratio = 10^19 > 9.22e18 (2^63).
+    let res_a: i128 = 10_000;
+    let res_b: i128 = 100_000_000_000_000_000_000_000; // 10^23
+    let provider = Address::generate(env);
+    ta_sac.mint(&provider, &res_a);
+    tb_sac.mint(&provider, &res_b);
+    AddLiquidity::new(&amm, &provider, res_a, res_b).execute();
+
+    // Swap 1 in ledger 201: +100 token_a (~2% price move < 5%) captures baseline and succeeds.
+    let trader = Address::generate(env);
+    ta_sac.mint(&trader, &1_100_i128);
+    let out1 = Swap::new(&amm, &trader, &ts.ta_addr, 100).execute();
+    assert!(out1 > 0);
+    assert!(!amm.is_paused());
+
+    // Swap 2 in SAME ledger 201: +1_000 token_a (>5% cumulative move) MUST trip, not bypass via i128 wrap!
+    let out2 = Swap::new(&amm, &trader, &ts.ta_addr, 1_000).execute();
+    assert_eq!(out2, 0);
+    assert!(amm.is_paused());
+    assert!(amm.get_circuit_breaker_config().tripped);
+}
+
+#[test]
+fn test_circuit_breaker_recovery_u64_max_cooldown_regression_1627() {
+    let ts = setup_pool(30);
+    let env = &ts.env;
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 202;
+        li.timestamp = 1_000;
+    });
+    let amm = AmmPoolClient::new(env, &ts.amm_addr);
+    let ta_sac = StellarAssetClient::new(env, &ts.ta_addr);
+    let tb_sac = StellarAssetClient::new(env, &ts.tb_addr);
+
+    amm.set_circuit_breaker_config(&100_i128, &u64::MAX);
+
+    let provider = Address::generate(env);
+    ta_sac.mint(&provider, &10_000_000_i128);
+    tb_sac.mint(&provider, &10_000_000_i128);
+    AddLiquidity::new(&amm, &provider, 10_000_000, 10_000_000).execute();
+
+    let out = Swap::new(&amm, &provider, &ts.ta_addr, 5_000_000).execute();
+    assert_eq!(out, 0);
+    assert!(amm.is_paused());
+
+    env.ledger().with_mut(|li| li.timestamp = 10_000);
+    assert!(!amm.try_circuit_breaker_recovery());
+    assert!(amm.is_paused());
+    assert!(amm.get_circuit_breaker_config().tripped);
+}
+
 // ── Issue #1093 Tests: remove_liquidity_one_sided reserve integrity ─────────
 
 #[test]
