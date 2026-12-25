@@ -50,7 +50,7 @@ deploy_batch_router() {
     else
       CURRENT_STEP="initialize batch_router"
       log "initializing batch_router admin=$ADMIN_ADDRESS factory=$FACTORY_CONTRACT_ID"
-      if invoke "$BATCH_ROUTER_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID" >/dev/null 2>&1; then
+      if invoke_quiet "$BATCH_ROUTER_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID"; then
         log "batch_router initialized"
       elif invoke_read "$BATCH_ROUTER_CONTRACT_ID" get_factory >/dev/null 2>&1; then
         # A previous run initialized it but died before persisting the marker.

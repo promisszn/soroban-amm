@@ -47,7 +47,7 @@ deploy_pol_vesting() {
     else
       CURRENT_STEP="initialize pol_vesting"
       log "initializing pol_vesting governance=$GOVERNANCE_CONTRACT_ID treasury=$ADMIN_ADDRESS"
-      if ! invoke "$POL_VESTING_CONTRACT_ID" initialize --governance "$GOVERNANCE_CONTRACT_ID" --treasury "$ADMIN_ADDRESS" >/dev/null 2>&1; then
+      if ! invoke_quiet "$POL_VESTING_CONTRACT_ID" initialize --governance "$GOVERNANCE_CONTRACT_ID" --treasury "$ADMIN_ADDRESS"; then
         if invoke_read "$POL_VESTING_CONTRACT_ID" get_governance 2>/dev/null | grep -q "$GOVERNANCE_CONTRACT_ID"; then
           log "pol_vesting already initialized"
         else

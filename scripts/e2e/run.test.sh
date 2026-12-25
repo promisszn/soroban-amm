@@ -97,7 +97,7 @@ FLOW_STUBS=""
 for _flow in v2 factory cl governance staking twap \
              token router dex_aggregator oracle_aggregator \
              cl_position_nft pol_vesting twap_consumer twal_consumer \
-             incentive_campaigns; do
+             incentive_campaigns batch_auction; do
   FLOW_STUBS+="
 run_${_flow}_flow() { printf '[stub] ${_flow} flow ran\n'; }"
 done
@@ -152,7 +152,7 @@ stub_run() {
 # These run run.sh directly without stubs because they never reach line 80+.
 # We still redirect stderr to capture the error message.
 
-ALL_FLOWS_STR="v2 factory cl governance staking twap token router dex_aggregator oracle_aggregator cl_position_nft pol_vesting twap_consumer twal_consumer incentive_campaigns"
+ALL_FLOWS_STR="v2 factory cl governance staking twap token router dex_aggregator oracle_aggregator cl_position_nft pol_vesting twap_consumer twal_consumer incentive_campaigns batch_auction"
 
 # 1. Unknown token in --only → exit 2, stderr contains available flow names,
 #    and generate_and_fund_source is never called (verified by the absence of
@@ -181,7 +181,7 @@ expect_exit "unknown --skip token exits 2" 2 \
 
 # 4. Empty selection: skip every declared flow → exit non-zero
 expect_exit "skipping all flows exits non-zero" 2 \
-  bash "$RUN" --skip "v2,factory,cl,governance,staking,twap,token,router,dex_aggregator,oracle_aggregator,cl_position_nft,pol_vesting,twap_consumer,twal_consumer,incentive_campaigns"
+  bash "$RUN" --skip "v2,factory,cl,governance,staking,twap,token,router,dex_aggregator,oracle_aggregator,cl_position_nft,pol_vesting,twap_consumer,twal_consumer,incentive_campaigns,batch_auction"
 
 # 5. --help lists available flow names
 expect_exit "--help exits 0" 0 \

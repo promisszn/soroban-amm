@@ -46,7 +46,7 @@ deploy_twal_consumer() {
     else
       CURRENT_STEP="initialize twal_consumer"
       log "initializing twal_consumer keeper=$ADMIN_ADDRESS"
-      if invoke "$TWAL_CONSUMER_CONTRACT_ID" initialize --keeper "$ADMIN_ADDRESS" >/dev/null 2>&1; then
+      if invoke_quiet "$TWAL_CONSUMER_CONTRACT_ID" initialize --keeper "$ADMIN_ADDRESS"; then
         log "twal_consumer initialized"
       elif invoke_read "$TWAL_CONSUMER_CONTRACT_ID" get_keeper | grep -q "$ADMIN_ADDRESS"; then
         # A previous run initialized it but died before persisting the marker.
@@ -106,7 +106,7 @@ twal_consumer_track_pool() {
   fi
 
   CURRENT_STEP="twal_consumer add_tracked_pool $pool_type"
-  invoke "$TWAL_CONSUMER_CONTRACT_ID" add_tracked_pool --pool "$pool" --pool_type "\"$pool_type\"" >/dev/null 2>&1 \
+  invoke_quiet "$TWAL_CONSUMER_CONTRACT_ID" add_tracked_pool --pool "$pool" --pool_type "\"$pool_type\"" \
     || die "failed to register $pool_type pool $pool with twal_consumer"
   if invoke_read "$TWAL_CONSUMER_CONTRACT_ID" is_tracked --pool "$pool" | grep -qx 'true'; then
     log "verified twal_consumer tracks $pool_type pool $pool"

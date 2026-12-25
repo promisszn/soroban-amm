@@ -41,7 +41,7 @@ deploy_batch_auction() {
     else
       CURRENT_STEP="initialize batch_auction"
       log "initializing batch_auction admin=$ADMIN_ADDRESS window=$DEFAULT_BATCH_WINDOW_SECS"
-      if ! invoke "$BATCH_AUCTION_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --batch_window_secs "$DEFAULT_BATCH_WINDOW_SECS" >/dev/null 2>&1; then
+      if ! invoke_quiet "$BATCH_AUCTION_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --batch_window_secs "$DEFAULT_BATCH_WINDOW_SECS"; then
         if invoke_read "$BATCH_AUCTION_CONTRACT_ID" get_admin 2>/dev/null | grep -q "$ADMIN_ADDRESS" || invoke_read "$BATCH_AUCTION_CONTRACT_ID" get_batch_window >/dev/null 2>/dev/null; then
           log "batch_auction already initialized"
         else

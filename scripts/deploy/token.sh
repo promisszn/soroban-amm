@@ -38,11 +38,11 @@ deploy_tokens() {
       # after deploy before any other transaction can land.
       CURRENT_STEP="initialize Token A"
       log "initializing Token A (immediately after deploy)"
-      invoke "$TOKEN_A_CONTRACT_ID" initialize \
+      invoke_quiet "$TOKEN_A_CONTRACT_ID" initialize \
         --admin "$SOURCE_PUBLIC_KEY" \
         --name "Soroban AMM Token A" \
         --symbol "SAMA" \
-        --decimals 7 >/dev/null 2>&1 || {
+        --decimals 7 || {
           if invoke_read "$TOKEN_A_CONTRACT_ID" name >/dev/null 2>/dev/null; then
             log "Token A already initialized (verified via name read)"
           else
@@ -73,11 +73,11 @@ deploy_tokens() {
 
       CURRENT_STEP="initialize Token B"
       log "initializing Token B (immediately after deploy)"
-      invoke "$TOKEN_B_CONTRACT_ID" initialize \
+      invoke_quiet "$TOKEN_B_CONTRACT_ID" initialize \
         --admin "$SOURCE_PUBLIC_KEY" \
         --name "Soroban AMM Token B" \
         --symbol "SAMB" \
-        --decimals 7 >/dev/null 2>&1 || {
+        --decimals 7 || {
           if invoke_read "$TOKEN_B_CONTRACT_ID" name >/dev/null 2>/dev/null; then
             log "Token B already initialized"
           else
@@ -112,11 +112,11 @@ deploy_tokens() {
       # has not been applied, so it is safe to send it again after a short wait.
       reward_initialized=0
       for attempt in 1 2 3 4; do
-        if invoke "$REWARD_TOKEN_CONTRACT_ID" initialize \
+        if invoke_quiet "$REWARD_TOKEN_CONTRACT_ID" initialize \
           --admin "$SOURCE_PUBLIC_KEY" \
           --name "Soroban AMM Reward" \
           --symbol "SAMR" \
-          --decimals 7 >/dev/null 2>&1; then
+          --decimals 7; then
           reward_initialized=1
           break
         fi

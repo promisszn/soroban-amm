@@ -52,7 +52,7 @@ deploy_incentive_campaigns() {
 
   CURRENT_STEP="initialize incentive_campaigns"
   log "initializing incentive_campaigns governance=$GOVERNANCE_CONTRACT_ID"
-  if invoke "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" initialize --governance "$GOVERNANCE_CONTRACT_ID" >/dev/null 2>&1; then
+  if invoke_quiet "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" initialize --governance "$GOVERNANCE_CONTRACT_ID"; then
     log "incentive_campaigns initialized"
   elif invoke_read "$INCENTIVE_CAMPAIGNS_CONTRACT_ID" get_governance >/dev/null 2>&1; then
     # A previous run initialized it but died before persisting the marker. The

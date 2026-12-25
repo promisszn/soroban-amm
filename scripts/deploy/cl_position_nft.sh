@@ -47,7 +47,7 @@ deploy_cl_position_nft() {
     else
       CURRENT_STEP="initialize cl_position_nft"
       log "initializing cl_position_nft admin=$ADMIN_ADDRESS cl_pool=$CL_POOL_CONTRACT_ID"
-      if invoke "$CL_POSITION_NFT_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --cl_pool "$CL_POOL_CONTRACT_ID" >/dev/null 2>&1; then
+      if invoke_quiet "$CL_POSITION_NFT_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --cl_pool "$CL_POOL_CONTRACT_ID"; then
         log "cl_position_nft initialized"
       elif cl_position_nft_pool_is "$CL_POSITION_NFT_CONTRACT_ID" "$CL_POOL_CONTRACT_ID"; then
         # A previous run initialized it but died before persisting the marker.
@@ -62,7 +62,7 @@ deploy_cl_position_nft() {
       # Option<Address>, which the CLI parses as JSON, hence the quotes.
       CURRENT_STEP="wire NFT into CL pool"
       log "wiring NFT contract into CL pool"
-      if invoke "$CL_POOL_CONTRACT_ID" set_position_nft --admin "$ADMIN_ADDRESS" --nft "\"$CL_POSITION_NFT_CONTRACT_ID\"" >/dev/null 2>&1; then
+      if invoke_quiet "$CL_POOL_CONTRACT_ID" set_position_nft --admin "$ADMIN_ADDRESS" --nft "\"$CL_POSITION_NFT_CONTRACT_ID\""; then
         log "NFT wired into CL pool"
       elif cl_pool_nft_is "$CL_POOL_CONTRACT_ID" "$CL_POSITION_NFT_CONTRACT_ID"; then
         log "NFT already wired into CL pool"

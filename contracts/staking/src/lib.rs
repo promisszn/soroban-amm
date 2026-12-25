@@ -929,7 +929,10 @@ impl Staking {
             return Err(StakingError::Paused);
         }
         staker.require_auth();
-        Self::_claim_rewards(&env, &staker)
+        let paid = Self::_claim_rewards(&env, &staker)?;
+        // An expired boost was paid up to here; drop it so it earns no more.
+        Self::settle_boost(env, staker);
+        Ok(paid)
     }
 
     /// Unstake LP tokens and claim pending rewards.
@@ -1229,7 +1232,7 @@ impl Staking {
     /// View pending rewards for a staker.
     pub fn pending_rewards(env: Env, staker: Address) -> i128 {
         Self::extend_instance_ttl(&env);
-        let effective = Self::_staker_effective(&env, &staker);
+        let effective = Self::_recorded_effective(&env, &staker);
         if effective == 0 {
             return 0;
         }
@@ -1341,20 +1344,17 @@ impl Staking {
     //      Option B, correctness isn't automatic; it depends on a keeper
     //      showing up. That dependency, not any remaining bug, is the
     //      tradeoff.
-    //   2. A staker who locks once and is never touched again (no stake,
-    //      unstake, extend_lock, or settle_boost) *and* whose lock has been
-    //      expired across one or more `update_rewards` calls will have their
-    //      still-unsettled reward-per-share delta paid out at the *current*
-    //      (decayed) boost when they finally do claim/unstake/get settled,
-    //      not split precisely at the expiry second. Splitting it exactly
-    //      would require checkpointing `AccumulatedRewardsPerShare` at every
-    //      lock's expiry — effectively reinventing Option B's slope/bias
-    //      timeline. In practice this window is exactly as large as a
-    //      keeper's neglect: call `settle_boost` promptly after expiry (the
-    //      tested, intended flow) and there is no meaningful gap to
-    //      misattribute. This is *why* the module docs call Option A
-    //      "keeper-assisted": its precision is bounded by keeper diligence,
-    //      where Option B's is unconditional.
+    //   2. The same staker keeps earning at the peak rate until something
+    //      settles the expiry, because rewards are shared out against that
+    //      recorded total. `claim`, `unstake`, `stake_locked` and
+    //      `settle_boost` all pay what was accrued at the recorded boost and
+    //      then drop it, so the payout does not depend on which one comes
+    //      first. Paying the decayed rate instead would not give the
+    //      difference to anyone else: it would strand it in the contract.
+    //      Splitting it exactly at the expiry second would require
+    //      checkpointing `AccumulatedRewardsPerShare` at every lock's expiry,
+    //      effectively reinventing Option B's slope/bias timeline. A keeper
+    //      that settles promptly keeps the window negligible.
     //
     // Every one of the required "no staker can withdraw more than they
     // staked" / "total rewards never exceed add_rewards" invariants holds
@@ -1502,17 +1502,12 @@ impl Staking {
         let old_effective = Self::_effective_amount(raw, stored_boost);
         let new_effective = Self::_effective_amount(raw, min_boost);
 
-        // Harvest pending rewards at the still-boosted rate (`old_effective`)
-        // before the effective amount changes underneath the rewards-debt
-        // accounting. Passing it explicitly matters: by this point
-        // `is_expired_and_stale` has already confirmed the lock is expired,
-        // so `_settle_pending`'s default (current-boost) effective amount
-        // would already be the decayed `new_effective`, understating what's
-        // owed for the period the staker was still at peak boost.
+        // Harvest pending rewards at the recorded, still-boosted rate before the
+        // effective amount changes underneath the rewards-debt accounting.
         let carried = if Self::is_paused(env.clone()) {
-            Self::_pending_at(&env, &staker, old_effective)
+            Self::pending_rewards(env.clone(), staker.clone())
         } else {
-            Self::_settle_pending_at(&env, &staker, Some(old_effective));
+            Self::_settle_pending(&env, &staker);
             0
         };
 
@@ -1791,7 +1786,7 @@ impl Staking {
                 .get(&DataKey::StakerAmount(staker.clone()))
                 .unwrap_or(0);
             let credited = if raw > 0 {
-                let effective = Self::_staker_effective(&env, &staker);
+                let effective = Self::_recorded_effective(&env, &staker);
                 let rewards_debt: i128 = env
                     .storage()
                     .persistent()
@@ -1985,7 +1980,7 @@ impl Staking {
         let reward_token: Address = env.storage().instance().get(&DataKey::RewardToken).unwrap();
         let pool_addr = env.current_contract_address();
 
-        let effective = Self::_staker_effective(env, staker);
+        let effective = Self::_recorded_effective(env, staker);
         let acc_per_share: i128 = env
             .storage()
             .instance()
@@ -2116,10 +2111,32 @@ impl Staking {
         boost::current_boost(stored_boost, lock_expiry, now, min_boost)
     }
 
-    /// Current effective amount for a staker, decay applied (#699). Used by
-    /// every reward-accrual path (`pending_rewards`, `_settle_pending`,
-    /// `_claim_rewards`) so an expired lock stops earning a boost the moment
-    /// it's read, not only once a write path happens to touch it.
+    /// The effective amount `TotalEffectiveStaked` counts for a staker: their
+    /// stake at the stored boost, even if that lock has expired and nobody has
+    /// settled it yet. Rewards are shared out against that total, so every
+    /// path that pays or reports them has to use this amount; the decayed one
+    /// would leave part of what was already distributed stuck in the contract.
+    fn _recorded_effective(env: &Env, staker: &Address) -> i128 {
+        let raw: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::StakerAmount(staker.clone()))
+            .unwrap_or(0);
+        if raw == 0 {
+            return 0;
+        }
+        let (min_boost, _) = Self::_boost_bounds(env);
+        let boost: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BoostMultiplier(staker.clone()))
+            .unwrap_or(min_boost);
+        Self::_effective_amount(raw, boost)
+    }
+
+    /// Current effective amount for a staker, decay applied (#699). This is
+    /// what the position earns once an expired boost is settled; see
+    /// `_recorded_effective` for rewards already accrued.
     fn _staker_effective(env: &Env, staker: &Address) -> i128 {
         let raw: i128 = env
             .storage()
@@ -2289,22 +2306,6 @@ impl Staking {
             .unwrap_or(0)
     }
 
-    /// The pending reward `staker` has accrued at the given effective amount,
-    /// without paying it out.
-    fn _pending_at(env: &Env, staker: &Address, effective: i128) -> i128 {
-        let acc_per_share: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::AccumulatedRewardsPerShare)
-            .unwrap_or(0);
-        let rewards_debt: i128 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::StakerRewardsDebt(staker.clone()))
-            .unwrap_or(0);
-        (effective * acc_per_share / SCALE_FACTOR - rewards_debt).max(0)
-    }
-
     /// Read the stored configuration, or `None` before `initialize`.
     fn _read_config(env: &Env) -> Option<StakingConfig> {
         let lp_token: Address = env.storage().instance().get(&DataKey::LpToken)?;
@@ -2348,19 +2349,7 @@ impl Staking {
     /// changes (used in stake_locked / extend_lock so rewards earned so far
     /// are not lost when the debt is recomputed against the new effective amount).
     fn _settle_pending(env: &Env, staker: &Address) {
-        Self::_settle_pending_at(env, staker, None);
-    }
-
-    /// Like `_settle_pending`, but lets the caller pin the effective amount
-    /// used to compute *and debit* the pending reward, instead of
-    /// recomputing it via `_staker_effective` (which applies the *current*
-    /// boost). `settle_boost` needs this: by the time it calls this, the
-    /// lock has already expired and `_current_boost`/`_staker_effective`
-    /// would already report the decayed (post-expiry) boost, silently
-    /// under-crediting rewards accrued while the staker was still at their
-    /// pre-expiry (higher) boost.
-    fn _settle_pending_at(env: &Env, staker: &Address, effective_override: Option<i128>) {
-        let effective = effective_override.unwrap_or_else(|| Self::_staker_effective(env, staker));
+        let effective = Self::_recorded_effective(env, staker);
         let acc_per_share: i128 = env
             .storage()
             .instance()
@@ -3155,15 +3144,23 @@ mod tests {
         );
         assert_eq!(staking.effective_staked(&staker_b), 1_000);
 
-        // A reward round distributed *after* expiry must split 1x:1x between
-        // two otherwise-identical stakers, not 1x:2.5x.
+        // Until something settles the expiry the pool still counts B at the
+        // recorded boost, so that is how the next round is shared out. Nothing
+        // may go missing in between: the two shares add up to the round.
+        let peak = staking.total_effective_staked() - 1_000;
+        assert_eq!(peak, 1_000 * boost_before / BOOST_SCALE);
+        let round = 1_000 + peak;
+        staking.update_rewards(&admin, &round);
+        assert_eq!(staking.pending_rewards(&staker_a), 1_000);
+        assert_eq!(staking.pending_rewards(&staker_b), peak);
+
+        // Claiming settles it, and from then on both earn exactly 1x.
+        assert_eq!(staking.claim(&staker_b), peak);
+        assert_eq!(staking.total_effective_staked(), 2_000);
+        staking.claim(&staker_a);
         staking.update_rewards(&admin, &1_000_i128);
-        let pending_a = staking.pending_rewards(&staker_a);
-        let pending_b = staking.pending_rewards(&staker_b);
-        assert_eq!(
-            pending_a, pending_b,
-            "an expired-but-unsettled lock must earn exactly 1x, matching an unlocked staker, from expiry onward"
-        );
+        assert_eq!(staking.pending_rewards(&staker_a), 500);
+        assert_eq!(staking.pending_rewards(&staker_b), 500);
     }
 
     #[test]
@@ -4721,6 +4718,45 @@ mod tests {
         staking.update_rewards(&admin, &2_500);
         advance_time(env, MAX_LOCK_DURATION + 1);
         (admin, staker, staking)
+    }
+
+    /// What a staker earned during their lock must not depend on whether they
+    /// claim, unstake, top up, or let a keeper call `settle_boost` first.
+    #[test]
+    fn test_boosted_rewards_are_paid_in_full_whichever_call_comes_first() {
+        for first in ["claim", "unstake", "stake", "settle_boost"] {
+            let env = Env::default();
+            let (admin, staker, staking) = expired_unsettled_lock(&env);
+            let reward_token = staking.get_pool_info().reward_token;
+            let rewards = StellarTokenClient::new(&env, &reward_token);
+            assert_eq!(staking.pending_rewards(&staker), 2_500, "{first}");
+
+            let staked = match first {
+                "claim" => {
+                    assert_eq!(staking.claim(&staker), 2_500);
+                    1_000
+                }
+                "unstake" => {
+                    assert_eq!(staking.unstake(&staker, &400), (400, 2_500));
+                    600
+                }
+                "stake" => {
+                    staking.stake(&staker, &500);
+                    1_500
+                }
+                _ => {
+                    staking.settle_boost(&staker);
+                    1_000
+                }
+            };
+            assert_eq!(rewards.balance(&staker), 2_500, "{first}");
+            assert_eq!(staking.get_owed_rewards(), 0, "{first}");
+            assert_eq!(staking.pending_rewards(&staker), 0, "{first}");
+            // The boost is gone, so the next round is earned at 1x.
+            assert_eq!(staking.total_effective_staked(), staked, "{first}");
+            staking.update_rewards(&admin, &staked);
+            assert_eq!(staking.pending_rewards(&staker), staked, "{first}");
+        }
     }
 
     #[test]

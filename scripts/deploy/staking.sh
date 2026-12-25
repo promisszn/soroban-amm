@@ -50,10 +50,10 @@ deploy_staking() {
     else
       CURRENT_STEP="initialize staking"
       log "initializing staking: lp=$LP_TOKEN_CONTRACT_ID reward=$REWARD_TOKEN_CONTRACT_ID admin=$ADMIN_ADDRESS"
-      if ! invoke "$STAKING_CONTRACT_ID" initialize \
+      if ! invoke_quiet "$STAKING_CONTRACT_ID" initialize \
           --lp_token "$LP_TOKEN_CONTRACT_ID" \
           --reward_token "$REWARD_TOKEN_CONTRACT_ID" \
-          --admin "$ADMIN_ADDRESS" >/dev/null 2>&1; then
+          --admin "$ADMIN_ADDRESS"; then
         if invoke_read "$STAKING_CONTRACT_ID" get_pool_info >/dev/null 2>/dev/null; then
           log "staking already initialized"
         else

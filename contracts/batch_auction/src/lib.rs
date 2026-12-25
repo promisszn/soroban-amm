@@ -28,8 +28,9 @@ use pool_interfaces::{AmmPoolClient, ConcentratedLiquidityClient, FactoryClient}
 use soroban_amm_sdk::emit_versioned_event;
 use soroban_sdk::token::Client as SepTokenClient;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
-    Symbol, Vec,
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
+    contract, contracterror, contractimpl, contracttype, symbol_short, vec, Address, BytesN, Env,
+    IntoVal, Symbol, Vec,
 };
 
 const DEFAULT_MAX_ORDERS: u32 = 50;
@@ -876,6 +877,23 @@ impl BatchAuction {
         Ok(Self::best_venue(&env, &order))
     }
 
+    /// Allow `venue` to move `amount` of the escrowed `token` in the next call.
+    /// Being the caller covers the swap itself, but the token transfer happens
+    /// one call deeper, where a contract has to authorize it explicitly.
+    fn authorize_pull(env: &Env, token: &Address, sender: &Address, venue: &Address, amount: i128) {
+        env.authorize_as_current_contract(vec![
+            env,
+            InvokerContractAuthEntry::Contract(SubContractInvocation {
+                context: ContractContext {
+                    contract: token.clone(),
+                    fn_name: symbol_short!("transfer"),
+                    args: (sender.clone(), venue.clone(), amount).into_val(env),
+                },
+                sub_invocations: vec![env],
+            }),
+        ]);
+    }
+
     /// The next stranded amount an order's trader can claim, and where it is
     /// stored. One order can have both a failed payout and a failed partial-fill
     /// refund; the payout comes first and each is claimed separately.
@@ -924,7 +942,23 @@ impl BatchAuction {
     fn execute_op(env: &Env, order: &Order, sender: &Address, deadline: u64) -> Result<i128, ()> {
         let (_, venue, venue_type) = Self::best_venue(env, order);
 
+        // The most the venue will pull. A CL pool takes only what it can fill
+        // before its price limit, and the authorization below must match the
+        // transferred amount exactly, so ask the pool first.
+        let pulled = match venue_type {
+            PoolType::Amm => order.amount_in,
+            PoolType::Cl => match ConcentratedLiquidityClient::new(env, &venue)
+                .try_estimate_price_impact(
+                    &order.zero_for_one,
+                    &order.amount_in,
+                    &order.sqrt_price_limit,
+                ) {
+                Ok(Ok(estimate)) => estimate.amount_in,
+                _ => return Err(()),
+            },
+        };
         let spent_before = SepTokenClient::new(env, &order.token_in).balance(sender);
+        Self::authorize_pull(env, &order.token_in, sender, &venue, pulled);
         let swap_result = match venue_type {
             PoolType::Amm => AmmPoolClient::new(env, &venue)
                 .try_swap(
@@ -2023,7 +2057,7 @@ mod tests {
     #[test]
     fn test_submit_and_settle() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2061,7 +2095,7 @@ mod tests {
     #[test]
     fn test_submit_order_rejects_mismatched_pool_tokens() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, _tb, pool, admin) = setup(&env);
@@ -2103,7 +2137,7 @@ mod tests {
     #[test]
     fn test_cancel_order_refunds_tokens() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2142,7 +2176,7 @@ mod tests {
     #[test]
     fn test_settle_before_window_reverts() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2171,7 +2205,7 @@ mod tests {
     #[test]
     fn test_settle_batch_honors_order_deadline_not_freshly_computed_one() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2214,7 +2248,7 @@ mod tests {
     #[test]
     fn test_settle_batch_still_executes_orders_within_their_own_deadline() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2241,7 +2275,7 @@ mod tests {
     #[test]
     fn test_multiple_traders_in_same_batch() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2292,7 +2326,7 @@ mod tests {
     #[test]
     fn test_unfillable_order_is_refunded_and_does_not_block_batch() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2355,7 +2389,7 @@ mod tests {
     #[test]
     fn test_submit_beyond_cap_returns_batch_full() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2412,7 +2446,7 @@ mod tests {
     #[test]
     fn test_settlement_with_exactly_max_orders_succeeds() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2460,7 +2494,7 @@ mod tests {
     #[test]
     fn test_submit_and_settle_cl_order() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -2513,7 +2547,7 @@ mod tests {
     #[test]
     fn test_quote_and_settle_route_to_best_venue() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -2589,7 +2623,7 @@ mod tests {
     #[test]
     fn test_submit_order_cl_rejects_alt_pool_with_wrong_pair() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -2636,7 +2670,7 @@ mod tests {
     #[test]
     fn test_quote_order_ignores_stored_alt_pool_with_wrong_pair() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -2691,7 +2725,7 @@ mod tests {
     #[test]
     fn test_amm_order_still_defaults_to_amm_pool_type() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2727,7 +2761,7 @@ mod tests {
     #[test]
     fn test_partial_settlement_refreshes_batch_opened_at() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2807,7 +2841,7 @@ mod tests {
     #[test]
     fn test_swap_failure_refund_via_try_transfer() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2854,7 +2888,7 @@ mod tests {
     #[test]
     fn test_failed_payout_does_not_revert_batch() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -2936,7 +2970,7 @@ mod tests {
     #[test]
     fn test_failed_deadline_refund_does_not_revert_batch() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -3498,7 +3532,7 @@ mod tests {
     #[test]
     fn test_hostile_venue_rejected_before_escrow() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -3543,7 +3577,7 @@ mod tests {
     #[test]
     fn test_hostile_alt_pool_rejected_as_strictly_as_primary() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -3591,7 +3625,7 @@ mod tests {
     #[test]
     fn test_submit_order_with_non_contract_venue_returns_typed_error_without_escrow() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -3631,7 +3665,7 @@ mod tests {
     #[test]
     fn test_legitimate_amm_and_cl_orders_escrow_and_settle() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, amm_pool, admin) = setup(&env);
@@ -3689,7 +3723,7 @@ mod tests {
     #[test]
     fn test_submit_order_cl_rejects_amm_pool_without_trapping_or_escrow() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, amm_pool, admin) = setup(&env);
@@ -3725,7 +3759,7 @@ mod tests {
     #[test]
     fn test_settle_batch_refunds_when_venue_type_changes_before_settlement() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, amm_pool, admin) = setup(&env);
@@ -3765,7 +3799,7 @@ mod tests {
     #[test]
     fn test_removed_venue_refunds_order_others_still_settle() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -3836,7 +3870,7 @@ mod tests {
     #[test]
     fn test_venue_allowlist_management_and_pagination() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -3877,7 +3911,7 @@ mod tests {
     #[test]
     fn test_add_venue_rejects_past_max_venues_and_recovers_after_remove() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
         // Filling the allowlist to MAX_VENUES makes 200 contract calls in one
         // test, which exceeds the default test-env CPU budget well before
@@ -3915,7 +3949,7 @@ mod tests {
     fn test_set_factory_is_admin_gated_and_attests_cl_venue_without_allowlist() {
         let env = Env::default();
         env.budget().reset_unlimited();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let amm_hash = env.deployer().upload_contract_wasm(amm::WASM);
@@ -3991,7 +4025,7 @@ mod tests {
     #[test]
     fn test_submit_order_rejects_deadline_too_far() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4021,7 +4055,7 @@ mod tests {
     #[test]
     fn test_expire_order_lifecycle() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4060,7 +4094,7 @@ mod tests {
     #[test]
     fn test_get_expired_orders_returns_only_expired() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4096,7 +4130,7 @@ mod tests {
     #[test]
     fn test_claim_refund_pays_out_and_clears_claimable() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let admin = Address::generate(&env);
@@ -4150,7 +4184,7 @@ mod tests {
     #[test]
     fn test_escrow_conservation_across_mixed_batch_outcomes() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4254,7 +4288,7 @@ mod tests {
     #[test]
     fn test_order_submitted_emits_versioned_event() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4308,7 +4342,7 @@ mod tests {
     #[test]
     fn test_order_settled_emits_versioned_event() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4366,7 +4400,7 @@ mod tests {
     #[test]
     fn test_order_cancelled_emits_versioned_event() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4421,7 +4455,7 @@ mod tests {
     #[test]
     fn test_admin_changed_emits_versioned_event() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (_ta, _tb, _pool, admin) = setup(&env);
@@ -4465,7 +4499,7 @@ mod tests {
     #[test]
     fn test_settled_event_emits_versioned_event() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4528,7 +4562,7 @@ mod tests {
         use soroban_sdk::Val;
 
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
 
         let (ta, tb, pool, admin) = setup(&env);
@@ -4985,7 +5019,7 @@ mod tests {
     #[test]
     fn test_expire_order_with_failed_refund_is_claimable_by_the_trader_only_once() {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         env.ledger().set_timestamp(1000);
         let (ta, tb, pool, admin) = setup(&env);
         let (client, addr, _) = {
@@ -5071,7 +5105,7 @@ mod tests {
     /// `MIN_TTL`, and assert the call restores it to `BUMP_TO`.
     fn assert_restores_ttl(name: &str, call: &dyn Fn(&Env, &BatchAuctionClient<'_>, &TtlCtx)) {
         let env = Env::default();
-        env.mock_all_auths_allowing_non_root_auth();
+        env.mock_all_auths();
         // Entries start with a long TTL so the token, pool and order survive
         // the ledger jump below while the auction's instance falls under MIN_TTL.
         env.ledger().with_mut(|l| {
@@ -5202,7 +5236,7 @@ mod tests {
     impl FreezableAuction<'_> {
         fn new() -> Self {
             let env = Env::default();
-            env.mock_all_auths_allowing_non_root_auth();
+            env.mock_all_auths();
             env.ledger().set_timestamp(1_000);
             let admin = Address::generate(&env);
             let freezable = || {

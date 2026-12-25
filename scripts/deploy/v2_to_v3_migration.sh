@@ -56,7 +56,7 @@ deploy_v2_to_v3_migration() {
       log "initializing v2_to_v3_migration admin=$ADMIN_ADDRESS factory=$FACTORY_CONTRACT_ID"
       # The contract exposes no getters to read the init state back, so a
       # failed initialize is fatal rather than assumed to be a rerun.
-      if ! invoke "$V2_TO_V3_MIGRATION_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID" >/dev/null 2>&1; then
+      if ! invoke_quiet "$V2_TO_V3_MIGRATION_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID"; then
         die "failed to initialize v2_to_v3_migration at $V2_TO_V3_MIGRATION_CONTRACT_ID"
       fi
       log "v2_to_v3_migration initialized"
@@ -69,7 +69,7 @@ deploy_v2_to_v3_migration() {
   elif should_deploy "v2_to_v3_migration"; then
     CURRENT_STEP="set default pair v2_to_v3_migration"
     log "setting v2_to_v3_migration default pair v2=$AMM_POOL_CONTRACT_ID v3=$CL_POOL_CONTRACT_ID"
-    if ! invoke "$V2_TO_V3_MIGRATION_CONTRACT_ID" set_default_pair --v2_pool "$AMM_POOL_CONTRACT_ID" --v3_pool "$CL_POOL_CONTRACT_ID" >/dev/null 2>&1; then
+    if ! invoke_quiet "$V2_TO_V3_MIGRATION_CONTRACT_ID" set_default_pair --v2_pool "$AMM_POOL_CONTRACT_ID" --v3_pool "$CL_POOL_CONTRACT_ID"; then
       die "failed to set default pair on v2_to_v3_migration at $V2_TO_V3_MIGRATION_CONTRACT_ID"
     fi
     persist_var "V2_TO_V3_MIGRATION_DEFAULT_PAIR_SET" "1"

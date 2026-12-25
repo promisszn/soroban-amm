@@ -63,14 +63,14 @@ deploy_governance() {
     else
       CURRENT_STEP="initialize governance"
       log "initializing governance: amm=$AMM_POOL_CONTRACT_ID lp=$LP_TOKEN_CONTRACT_ID voting=$DEFAULT_VOTING_PERIOD_SECS timelock=$DEFAULT_TIMELOCK_SECS quorum=$DEFAULT_QUORUM_BPS stake=$DEFAULT_MIN_PROPOSER_STAKE_BPS"
-      if ! invoke "$GOVERNANCE_CONTRACT_ID" initialize \
+      if ! invoke_quiet "$GOVERNANCE_CONTRACT_ID" initialize \
           --admin "$ADMIN_ADDRESS" \
           --amm_pool "$AMM_POOL_CONTRACT_ID" \
           --lp_token "$LP_TOKEN_CONTRACT_ID" \
           --voting_period_secs "$DEFAULT_VOTING_PERIOD_SECS" \
           --timelock_secs "$DEFAULT_TIMELOCK_SECS" \
           --quorum_bps "$DEFAULT_QUORUM_BPS" \
-          --min_proposer_stake_bps "$DEFAULT_MIN_PROPOSER_STAKE_BPS" >/dev/null 2>&1; then
+          --min_proposer_stake_bps "$DEFAULT_MIN_PROPOSER_STAKE_BPS"; then
         if invoke_read "$GOVERNANCE_CONTRACT_ID" get_params >/dev/null 2>/dev/null; then
           log "governance already initialized"
         else

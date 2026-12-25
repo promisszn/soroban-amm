@@ -41,7 +41,7 @@ deploy_twap_consumer() {
     else
       CURRENT_STEP="initialize twap_consumer"
       log "initializing twap_consumer keeper=$ADMIN_ADDRESS"
-      if invoke "$TWAP_CONSUMER_CONTRACT_ID" initialize --keeper "$ADMIN_ADDRESS" >/dev/null 2>&1; then
+      if invoke_quiet "$TWAP_CONSUMER_CONTRACT_ID" initialize --keeper "$ADMIN_ADDRESS"; then
         log "twap_consumer initialized"
       elif invoke_read "$TWAP_CONSUMER_CONTRACT_ID" get_keeper >/dev/null 2>&1; then
         # A previous run initialized it but died before persisting the marker.

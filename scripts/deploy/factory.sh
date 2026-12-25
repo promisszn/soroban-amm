@@ -127,10 +127,10 @@ deploy_factory() {
       local pre
       pre=$(invoke_read "$FACTORY_CONTRACT_ID" get_pool_count 2>/dev/null || true)
       # Try initialize; if AlreadyInitialized error, treat as success for idempotency
-      if ! invoke "$FACTORY_CONTRACT_ID" initialize \
+      if ! invoke_quiet "$FACTORY_CONTRACT_ID" initialize \
           --admin "$ADMIN_ADDRESS" \
           --amm_wasm_hash "$AMM_WASM_HASH" \
-          --token_wasm_hash "$TOKEN_WASM_HASH" >/dev/null 2>&1; then
+          --token_wasm_hash "$TOKEN_WASM_HASH"; then
         # Check if error is AlreadyInitialized
         if echo "$pre" | grep -qE '[0-9]+' || invoke_read "$FACTORY_CONTRACT_ID" get_pool_count >/dev/null 2>/dev/null; then
           log "factory already initialized (idempotent)"
@@ -154,7 +154,7 @@ deploy_factory() {
       else
         CURRENT_STEP="register CL WASM hash on factory"
         log "registering CL WASM hash on factory"
-        if ! invoke "$FACTORY_CONTRACT_ID" set_cl_wasm_hash --cl_wasm_hash "$CL_WASM_HASH" >/dev/null 2>&1; then
+        if ! invoke_quiet "$FACTORY_CONTRACT_ID" set_cl_wasm_hash --cl_wasm_hash "$CL_WASM_HASH"; then
           warn "failed to register CL WASM hash — may already be set or factory not ready"
         else
           log "CL WASM hash registered"

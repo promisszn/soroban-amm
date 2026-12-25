@@ -192,6 +192,9 @@ should_skip_persisted() {
 
 # ── Stellar helpers ────────────────────────────────────────────────────────
 
+# shellcheck source=scripts/lib/rpc_retry.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/rpc_retry.sh"
+
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     die "missing required command: $1"
@@ -211,7 +214,7 @@ deploy_contract() {
   local wasm="$1"
   local output contract_id
   CURRENT_STEP="stellar contract deploy --wasm $(basename "$wasm")"
-  output="$(stellar contract deploy \
+  output="$(rpc_retry stellar contract deploy \
     --wasm "$wasm" \
     --network "$NETWORK" \
     --source "$SOURCE_ACCOUNT" 2>&1)"
@@ -232,7 +235,7 @@ upload_wasm() {
   local wasm="$1"
   local output hash
   CURRENT_STEP="stellar contract upload --wasm $(basename "$wasm")"
-  output="$(stellar contract upload \
+  output="$(rpc_retry stellar contract upload \
     --wasm "$wasm" \
     --network "$NETWORK" \
     --source "$SOURCE_ACCOUNT" 2>&1)"
@@ -257,11 +260,22 @@ invoke() {
   local contract_id="$1"
   shift
   CURRENT_STEP="stellar contract invoke --id ${contract_id:0:8}... -- $*"
-  stellar contract invoke \
+  rpc_retry stellar contract invoke \
     --id "$contract_id" \
     --network "$NETWORK" \
     --source "$SOURCE_ACCOUNT" \
     -- "$@"
+}
+
+# invoke_quiet — invoke for a call whose result nobody reads. Silent when it
+# works; when it fails the CLI's output goes to the log, so the reason is there.
+invoke_quiet() {
+  local out rc=0
+  out=$(trap - ERR; invoke "$@" 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    printf '[deploy] %s on %s failed:\n%s\n' "$2" "$1" "$out" >&2
+  fi
+  return "$rc"
 }
 
 # invoke_read — invoke for a read-only query. Like invoke, it adds the `--`
@@ -273,7 +287,7 @@ invoke() {
 invoke_read() {
   local contract_id="$1"
   shift
-  stellar contract invoke \
+  rpc_retry stellar contract invoke \
     --id "$contract_id" \
     --network "$NETWORK" \
     --source "$SOURCE_ACCOUNT" \

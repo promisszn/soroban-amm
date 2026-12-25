@@ -60,10 +60,10 @@ deploy_oracle_adapter() {
   fi
 
   CURRENT_STEP="initialize $mode oracle adapter"
-  if invoke "$adapter_id" initialize \
+  if invoke_quiet "$adapter_id" initialize \
     --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID" \
     --consumer "$TWAP_CONSUMER_CONTRACT_ID" --mode "$mode" \
-    --window_seconds 1800 --max_age_seconds 3600 --fee_tiers "$fee_tiers" >/dev/null 2>&1; then
+    --window_seconds 1800 --max_age_seconds 3600 --fee_tiers "$fee_tiers"; then
     log "$mode oracle adapter initialized"
   elif invoke_read "$adapter_id" get_admin >/dev/null 2>&1; then
     # A previous run initialized it but died before persisting the marker. The

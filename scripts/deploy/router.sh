@@ -47,7 +47,7 @@ deploy_router() {
     else
       CURRENT_STEP="initialize router"
       log "initializing router admin=$ADMIN_ADDRESS factory=$FACTORY_CONTRACT_ID"
-      if invoke "$ROUTER_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID" >/dev/null 2>&1; then
+      if invoke_quiet "$ROUTER_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID"; then
         log "router initialized"
       elif router_factory_is "$ROUTER_CONTRACT_ID" "$FACTORY_CONTRACT_ID"; then
         # A previous run initialized it but died before persisting the marker.

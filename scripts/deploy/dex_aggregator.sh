@@ -47,7 +47,7 @@ deploy_dex_aggregator() {
     else
       CURRENT_STEP="initialize dex_aggregator"
       log "initializing dex_aggregator admin=$ADMIN_ADDRESS factory=$FACTORY_CONTRACT_ID"
-      if ! invoke "$DEX_AGGREGATOR_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID" >/dev/null 2>&1; then
+      if ! invoke_quiet "$DEX_AGGREGATOR_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --factory "$FACTORY_CONTRACT_ID"; then
         warn "failed to initialize dex_aggregator — may already be initialized"
       else
         log "dex_aggregator initialized"

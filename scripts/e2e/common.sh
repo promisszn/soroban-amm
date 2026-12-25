@@ -30,6 +30,9 @@ die() {
   exit 1
 }
 
+# shellcheck source=scripts/lib/rpc_retry.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/rpc_retry.sh"
+
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     die "missing required command: $1"
@@ -316,7 +319,7 @@ invoke_as() {
   err=$(mktemp)
   for attempt in 1 2; do
     rc=0
-    out=$(stellar contract invoke \
+    out=$(rpc_retry stellar contract invoke \
       --id "$contract_id" \
       --network "$NETWORK" \
       --source "$account" \
@@ -387,6 +390,9 @@ expect_fail() {
   if [[ "$rc" -eq 0 ]]; then
     die "$label: expected the call to be rejected, but it succeeded: $out"
   fi
+  if grep -qi 'preflight queue full' <<<"$out"; then
+    die "$label: the RPC node stayed overloaded, so the contract was never asked: $out"
+  fi
   pass "$label"
 }
 
@@ -416,7 +422,7 @@ e2e_retry() {
   shift
   for attempt in $(seq 1 "$max_attempts"); do
     rc=0
-    out=$("$@" 2>&1) || rc=$?
+    out=$(rpc_retry "$@" 2>&1) || rc=$?
     if [[ "$rc" -eq 0 ]]; then
       printf '%s\n' "$out"
       return 0
