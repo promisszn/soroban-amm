@@ -35,29 +35,37 @@ deploy_oracle_aggregator() {
 
   if should_skip_persisted "ORACLE_AGGREGATOR_INITIALIZED"; then
     log "skipping oracle_aggregator initialize (already done)"
-  else
-    if ! should_deploy "oracle_aggregator"; then
-      log "skipping oracle_aggregator initialize (--only/--skip filter)"
-    else
-      CURRENT_STEP="initialize oracle_aggregator"
-      log "initializing oracle_aggregator admin=$ADMIN_ADDRESS staleness=$DEFAULT_ORACLE_MAX_STALENESS_SECS"
-      if ! invoke "$ORACLE_AGGREGATOR_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --max_staleness_seconds "$DEFAULT_ORACLE_MAX_STALENESS_SECS" >/dev/null 2>&1; then
-        if invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_admin 2>/dev/null | grep -q "$ADMIN_ADDRESS" || invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_sources >/dev/null 2>/dev/null; then
-          log "oracle_aggregator already initialized"
-        else
-          warn "failed to initialize oracle_aggregator"
-        fi
-      else
-        log "oracle_aggregator initialized"
-      fi
-      persist_var "ORACLE_AGGREGATOR_INITIALIZED" "1"
-    fi
+    CURRENT_STEP="verify oracle_aggregator"
+    verify_oracle_aggregator "$ORACLE_AGGREGATOR_CONTRACT_ID" "$ADMIN_ADDRESS"
+    return 0
+  fi
+  if ! should_deploy "oracle_aggregator"; then
+    log "skipping oracle_aggregator initialize (--only/--skip filter)"
+    return 0
   fi
 
-  CURRENT_STEP="verify oracle_aggregator"
-  if invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_sources >/dev/null 2>/dev/null || invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_admin >/dev/null 2>/dev/null; then
-    log "verified oracle_aggregator liveness"
+  CURRENT_STEP="initialize oracle_aggregator"
+  log "initializing oracle_aggregator admin=$ADMIN_ADDRESS staleness=$DEFAULT_ORACLE_MAX_STALENESS_SECS"
+  if invoke "$ORACLE_AGGREGATOR_CONTRACT_ID" initialize --admin "$ADMIN_ADDRESS" --max_staleness_seconds "$DEFAULT_ORACLE_MAX_STALENESS_SECS" >/dev/null 2>&1; then
+    log "oracle_aggregator initialized"
+  elif invoke_read "$ORACLE_AGGREGATOR_CONTRACT_ID" get_admin >/dev/null 2>&1; then
+    # A previous run initialized it but died before persisting the marker. The
+    # verification below decides whether its admin is the intended one.
+    log "oracle_aggregator already initialized"
   else
-    warn "oracle_aggregator verification warning"
+    die "failed to initialize oracle_aggregator at $ORACLE_AGGREGATOR_CONTRACT_ID"
   fi
+
+  # Verified before the marker is written, so a hijacked or half-initialized
+  # instance is never recorded as done.
+  CURRENT_STEP="verify oracle_aggregator"
+  verify_oracle_aggregator "$ORACLE_AGGREGATOR_CONTRACT_ID" "$ADMIN_ADDRESS"
+  persist_var "ORACLE_AGGREGATOR_INITIALIZED" "1"
+}
+
+# verify_oracle_aggregator ID EXPECTED_ADMIN
+# `initialize` can be front-run, so read the admin back and abort the deploy
+# if it is not ours.
+verify_oracle_aggregator() {
+  verify_contract_admin oracle_aggregator "$1" "$2" get_admin
 }

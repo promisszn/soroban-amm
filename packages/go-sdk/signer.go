@@ -49,9 +49,15 @@ func NewKeypairSigner(secret string) (Signer, error) {
 
 func (s *keypairSigner) Address() string { return s.address }
 
-func (s *keypairSigner) SignEnvelope(_ context.Context, envelopeXDR, networkPassphrase string) (string, error) {
+func (s *keypairSigner) SignEnvelope(ctx context.Context, envelopeXDR, networkPassphrase string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if networkPassphrase == "" {
+		return "", fmt.Errorf("%w: network passphrase is required", ErrInvalidConfig)
+	}
 	raw, err := base64.StdEncoding.DecodeString(envelopeXDR)
-	if err != nil || len(raw) < 12 {
+	if err != nil || len(raw) < 12 || len(raw)%4 != 0 {
 		return "", fmt.Errorf("%w: invalid transaction envelope", ErrXDR)
 	}
 	if int32(uint32(raw[0])<<24|uint32(raw[1])<<16|uint32(raw[2])<<8|uint32(raw[3])) != envelopeTypeTx {
@@ -97,10 +103,21 @@ func (s SignerFunc) SignEnvelope(ctx context.Context, envelopeXDR string, networ
 	return s.Sign(ctx, envelopeXDR, networkPassphrase)
 }
 
-// ValidateSigner checks that a Signer reports a valid Stellar account address.
+// ValidateSigner checks that a Signer is usable and reports a valid Stellar
+// account address.
 func ValidateSigner(s Signer) error {
 	if s == nil {
 		return ErrNoSigner
+	}
+	switch sf := s.(type) {
+	case SignerFunc:
+		if sf.Sign == nil {
+			return ErrNoSigner
+		}
+	case *SignerFunc:
+		if sf == nil || sf.Sign == nil {
+			return ErrNoSigner
+		}
 	}
 	if !IsAccountAddress(s.Address()) {
 		return ErrSignerAddress

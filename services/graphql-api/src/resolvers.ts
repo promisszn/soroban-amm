@@ -12,7 +12,7 @@ import {
   type AlertConfig,
   type AlertMetric,
 } from "./indexer.js";
-import { asSeconds } from "./time.js";
+import { asSeconds, type Seconds } from "./time.js";
 import type { AnalyticsStore } from "./store/interface.js";
 import type { PoolIndexer } from "./indexer.js";
 
@@ -27,6 +27,17 @@ function activeIndexer(context?: Partial<GraphQLContext>): PoolIndexer {
 }
 
 export const pubsub = new PubSub();
+
+/** An optional time bound: `null` and `undefined` both mean "unbounded". */
+function timeBound(name: string, value: number | null | undefined): Seconds | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (!Number.isFinite(value) || value < 0) {
+    throw new GraphQLError(`${name} must be a non-negative timestamp`, {
+      extensions: { code: "BAD_USER_INPUT" },
+    });
+  }
+  return asSeconds(value);
+}
 
 export const resolvers = {
   Query: {
@@ -52,14 +63,18 @@ export const resolvers = {
       activeIndexer(context).getPositions(owner),
     priceHistory: (
       _: unknown,
-      { poolId, from, to }: { poolId: string; from?: number; to?: number },
+      { poolId, from, to }: { poolId: string; from?: number | null; to?: number | null },
       context?: GraphQLContext,
-    ) =>
-      activeIndexer(context).getPriceHistory(
-        poolId,
-        from === undefined ? undefined : asSeconds(from),
-        to === undefined ? undefined : asSeconds(to),
-      ),
+    ) => {
+      const start = timeBound("from", from);
+      const end = timeBound("to", to);
+      if (start !== undefined && end !== undefined && start > end) {
+        throw new GraphQLError("from must not be after to", {
+          extensions: { code: "BAD_USER_INPUT" },
+        });
+      }
+      return activeIndexer(context).getPriceHistory(poolId, start, end);
+    },
     twal: (
       _: unknown,
       { poolId, windowSeconds }: { poolId: string; windowSeconds: number },

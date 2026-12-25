@@ -252,3 +252,34 @@ describe("poolEvent subscription", () => {
     await iterator.return?.();
   });
 });
+
+describe("priceHistory bounds", () => {
+  const query = "query ($from: Float, $to: Float) { priceHistory(poolId: \"pool-1\", from: $from, to: $to) { timestamp } }";
+  const points = [1000, 2000].map((timestamp) => ({ poolId: "pool-1", timestamp, price: 1 }));
+
+  async function run(variables: Record<string, unknown>) {
+    const indexer = new PoolIndexer();
+    (indexer as unknown as { priceHistory: unknown[] }).priceHistory = [...points];
+    const response = await server.executeOperation(
+      { query, variables },
+      { contextValue: { indexer } },
+    );
+    assert.equal(response.body.kind, "single");
+    if (response.body.kind !== "single") throw new Error("unreachable");
+    return response.body.singleResult;
+  }
+
+  it("treats explicit null bounds as unbounded", async () => {
+    for (const variables of [{ from: null, to: null }, {}, { from: 0 }, { from: null, to: 5000 }]) {
+      const result = await run(variables);
+      assert.equal(result.errors, undefined);
+      assert.equal((result.data?.priceHistory as unknown[]).length, 2, JSON.stringify(variables));
+    }
+  });
+
+  it("rejects negative and inverted bounds", async () => {
+    assertBadUserInput((await run({ from: -1 })).errors as ClientError[], /from must be a non-negative/);
+    assertBadUserInput((await run({ to: -1 })).errors as ClientError[], /to must be a non-negative/);
+    assertBadUserInput((await run({ from: 2000, to: 1000 })).errors as ClientError[], /from must not be after to/);
+  });
+});

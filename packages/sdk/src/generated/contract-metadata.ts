@@ -758,63 +758,12 @@ export const CONTRACT_METADATA = {
       "6": "NotInitialized",
       "7": "Paused",
       "8": "Unauthorized",
-      "9": "InvalidFeeBps"
+      "9": "InvalidFeeBps",
+      "10": "InvalidRoute",
+      "11": "InvalidAmount",
+      "12": "PoolCallFailed"
     },
     "structs": {
-      "PriceImpactEstimate": [
-        {
-          "name": "amount_in",
-          "type": "i128"
-        },
-        {
-          "name": "amount_in_after_fee",
-          "type": "i128"
-        },
-        {
-          "name": "amount_out",
-          "type": "i128"
-        },
-        {
-          "name": "fee_amount",
-          "type": "i128"
-        },
-        {
-          "name": "spot_price_before",
-          "type": "i128"
-        },
-        {
-          "name": "effective_price",
-          "type": "i128"
-        },
-        {
-          "name": "price_impact_bps",
-          "type": "i128"
-        },
-        {
-          "name": "sqrt_price_before",
-          "type": "u128"
-        },
-        {
-          "name": "sqrt_price_after",
-          "type": "u128"
-        },
-        {
-          "name": "tick_before",
-          "type": "i32"
-        },
-        {
-          "name": "tick_after",
-          "type": "i32"
-        },
-        {
-          "name": "active_liquidity_before",
-          "type": "i128"
-        },
-        {
-          "name": "active_liquidity_after",
-          "type": "i128"
-        }
-      ],
       "RouteHop": [
         {
           "name": "pool",

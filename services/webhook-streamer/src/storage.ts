@@ -103,6 +103,24 @@ function emptyState(): StateFile {
   };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** An absent section is fine; a present one needs its list and a finite `nextId`. */
+function isIdList(section: unknown, listKey: string): boolean {
+  if (section === undefined) return true;
+  return isPlainObject(section) && Array.isArray(section[listKey]) && Number.isFinite(section["nextId"]);
+}
+
+function isCursorMap(section: unknown): boolean {
+  if (section === undefined) return true;
+  return (
+    isPlainObject(section) &&
+    Object.values(section).every((state) => isPlainObject(state) && typeof state["cursor"] === "string")
+  );
+}
+
 /**
  * Single-file JSON store. The file holds subscription secrets (they are needed
  * to sign deliveries and replays), so it is created readable by the owner only.
@@ -135,6 +153,18 @@ export class FileStateStore implements StateStore {
           "Refusing to start; move the file aside to start fresh.",
       );
     }
+    for (const [section, valid] of [
+      ["subscriptions", isIdList(file.subscriptions, "subscriptions")],
+      ["deadLetters", isIdList(file.deadLetters, "entries")],
+      ["cursors", isCursorMap(file.cursors)],
+    ] as const) {
+      if (!valid) {
+        throw new StateFileError(
+          `${this.path} has corrupt ${section} state. ` +
+            "Refusing to start; fix or move the file aside to start fresh.",
+        );
+      }
+    }
     const empty = emptyState();
     return {
       version: 1,
@@ -145,20 +175,18 @@ export class FileStateStore implements StateStore {
   }
 
   /** Writes the whole state atomically: temp file, fsync, rename. */
-  private write(): void {
+  private write(nextState: StateFile): void {
     const tmp = `${this.path}.${process.pid}.tmp`;
     const fd = openSync(tmp, "w", 0o600);
     try {
-      writeSync(fd, JSON.stringify(this.state));
+      writeSync(fd, JSON.stringify(nextState));
       fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    try {
       renameSync(tmp, this.path);
     } catch (err) {
       try { unlinkSync(tmp); } catch { /* best effort */ }
       throw err;
+    } finally {
+      try { closeSync(fd); } catch { /* already closed */ }
     }
     // Persist the rename itself.
     try {
@@ -173,22 +201,25 @@ export class FileStateStore implements StateStore {
     return structuredClone(this.state.subscriptions);
   }
   saveSubscriptions(state: SubscriptionState): void {
-    this.state.subscriptions = structuredClone(state);
-    this.write();
+    const next = { ...this.state, subscriptions: structuredClone(state) };
+    this.write(next);
+    this.state = next;
   }
   loadDeadLetters(): DeadLetterState {
     return structuredClone(this.state.deadLetters);
   }
   saveDeadLetters(state: DeadLetterState): void {
-    this.state.deadLetters = structuredClone(state);
-    this.write();
+    const next = { ...this.state, deadLetters: structuredClone(state) };
+    this.write(next);
+    this.state = next;
   }
   loadCursors(): Record<string, CursorState> {
     return structuredClone(this.state.cursors);
   }
   saveCursor(contractId: string, state: CursorState): void {
-    this.state.cursors[contractId] = { ...state };
-    this.write();
+    const next = { ...this.state, cursors: { ...this.state.cursors, [contractId]: { ...state } } };
+    this.write(next);
+    this.state = next;
   }
   flush(): void {
     // Every save writes through, so there is nothing buffered.

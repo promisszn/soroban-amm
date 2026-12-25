@@ -14,16 +14,26 @@ jobs:
             - name: Checkout
               uses: actions/checkout@v7
             - name: Check repository hygiene
+              shell: bash
               run: |
+                  set -euo pipefail
                   bash scripts/check_repo_hygiene.sh tracked
                   bash scripts/check_repo_hygiene.test.sh
-                  bash scripts/check_staking_deploy.test.sh
-                  bash scripts/check_pol_vesting_deploy.test.sh
-                  bash scripts/check_twap_consumer_deploy.test.sh
-                  bash scripts/check_batch_router_deploy.test.sh
-                  bash scripts/e2e/common.test.sh
-                  bash scripts/e2e/flows.test.sh
-                  bash scripts/e2e/run.test.sh
+                  # Globbed so a new suite runs without editing this file. Each
+                  # pattern must match, so a moved directory cannot pass by
+                  # running nothing.
+                  shopt -s nullglob
+                  export LC_ALL=C
+                  deploy_suites=(scripts/check_*_deploy.test.sh)
+                  e2e_suites=(scripts/e2e/*.test.sh)
+                  if [[ ${#deploy_suites[@]} -eq 0 || ${#e2e_suites[@]} -eq 0 ]]; then
+                    echo "::error::no deploy or e2e test suites matched"
+                    exit 1
+                  fi
+                  for suite in "${deploy_suites[@]}" "${e2e_suites[@]}"; do
+                    echo "== $suite"
+                    bash "$suite"
+                  done
                   python3 -m unittest discover -s scripts/tests
             - name: Check release manifest
               run: make check-release-manifest
@@ -71,7 +81,7 @@ jobs:
             # fast, and does not need this job's compiler to match the CLI's
             # locked dependency tree the way `cargo install` would.
             - name: Install Stellar CLI
-              uses: stellar/stellar-cli@v30.0.1
+              uses: stellar/stellar-cli@v30.1.0
             - name: Check committed ABI against contract interfaces
               run: make check-abi
             - name: Test ABI generator and checker
