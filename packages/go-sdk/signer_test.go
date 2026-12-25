@@ -162,6 +162,101 @@ func TestSharesOfRejectsChecksumCorruptedProviderBeforeRPC(t *testing.T) {
 	}
 }
 
+func TestKeypairSignerRejectsCanceledContext(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	secret, err := EncodeStrkey(seed, StrkeySeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewKeypairSigner(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := BuildInvokeEnvelope(InvokeSpec{
+		SourceAccount: signer.Address(), ContractID: zeroContract,
+		Method: "swap", NetworkPassphrase: NetworkTestnet,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := signer.SignEnvelope(ctx, envelope, NetworkTestnet); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestKeypairSignerRejectsEmptyNetworkPassphrase(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	secret, err := EncodeStrkey(seed, StrkeySeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewKeypairSigner(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := BuildInvokeEnvelope(InvokeSpec{
+		SourceAccount: signer.Address(), ContractID: zeroContract,
+		Method: "swap", NetworkPassphrase: NetworkTestnet,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := signer.SignEnvelope(context.Background(), envelope, ""); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig, got %v", err)
+	}
+}
+
+func TestKeypairSignerRejectsUnalignedEnvelopeXDR(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	secret, err := EncodeStrkey(seed, StrkeySeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewKeypairSigner(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid envelopeTypeTx header (4 bytes) + 5 payload bytes (unaligned) + 4 zero signature-count bytes = 13 bytes.
+	raw := []byte{
+		0, 0, 0, byte(envelopeTypeTx),
+		1, 2, 3, 4, 5,
+		0, 0, 0, 0,
+	}
+	unaligned := base64.StdEncoding.EncodeToString(raw)
+
+	if _, err := signer.SignEnvelope(context.Background(), unaligned, NetworkTestnet); !errors.Is(err, ErrXDR) {
+		t.Fatalf("expected ErrXDR, got %v", err)
+	}
+}
+
+func TestValidateSignerRejectsNilSignerFunc(t *testing.T) {
+	if err := ValidateSigner(SignerFunc{Addr: zeroAccount}); !errors.Is(err, ErrNoSigner) {
+		t.Fatalf("expected ErrNoSigner for SignerFunc value with nil Sign, got %v", err)
+	}
+	if err := ValidateSigner(&SignerFunc{Addr: zeroAccount}); !errors.Is(err, ErrNoSigner) {
+		t.Fatalf("expected ErrNoSigner for *SignerFunc pointer with nil Sign, got %v", err)
+	}
+	var nilPtr *SignerFunc
+	if err := ValidateSigner(nilPtr); !errors.Is(err, ErrNoSigner) {
+		t.Fatalf("expected ErrNoSigner for nil *SignerFunc pointer, got %v", err)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {

@@ -41,6 +41,8 @@ const (
 	scoContract      int32 = 1
 	scAddressAccount int32 = 0
 	scAddressCntrct  int32 = 1
+
+	maxScValDepth = 64
 )
 
 // ScValue is a typed Soroban contract value. Exactly one field is meaningful,
@@ -149,6 +151,9 @@ func DecodeScVal(b []byte) (ScValue, error) {
 	if err != nil {
 		return ScValue{}, err
 	}
+	if r.pos != len(r.buf) {
+		return ScValue{}, fmt.Errorf("%w: %d trailing bytes", ErrXDR, len(r.buf)-r.pos)
+	}
 	return v, nil
 }
 
@@ -249,6 +254,13 @@ func writeScAddress(w *xdrWriter, strkey string) error {
 }
 
 func readScVal(r *xdrReader) (ScValue, error) {
+	return readScValDepth(r, 0)
+}
+
+func readScValDepth(r *xdrReader, depth int) (ScValue, error) {
+	if depth > maxScValDepth {
+		return ScValue{}, fmt.Errorf("%w: nesting depth exceeds %d", ErrXDR, maxScValDepth)
+	}
 	t, err := r.readInt32()
 	if err != nil {
 		return ScValue{}, err
@@ -261,7 +273,10 @@ func readScVal(r *xdrReader) (ScValue, error) {
 		if err != nil {
 			return ScValue{}, err
 		}
-		v.Bool = b != 0
+		if b != 0 && b != 1 {
+			return ScValue{}, fmt.Errorf("%w: invalid bool value %d", ErrXDR, b)
+		}
+		v.Bool = b == 1
 	case scvVoid:
 	case scvU32:
 		if v.U32, err = r.readUint32(); err != nil {
@@ -310,6 +325,9 @@ func readScVal(r *xdrReader) (ScValue, error) {
 		if err != nil {
 			return ScValue{}, err
 		}
+		if present != 0 && present != 1 {
+			return ScValue{}, fmt.Errorf("%w: invalid optional vec discriminant %d", ErrXDR, present)
+		}
 		if present == 0 {
 			return v, nil
 		}
@@ -319,7 +337,7 @@ func readScVal(r *xdrReader) (ScValue, error) {
 		}
 		v.Vec = make([]ScValue, 0, n)
 		for i := uint32(0); i < n; i++ {
-			item, err := readScVal(r)
+			item, err := readScValDepth(r, depth+1)
 			if err != nil {
 				return ScValue{}, err
 			}
@@ -330,6 +348,9 @@ func readScVal(r *xdrReader) (ScValue, error) {
 		if err != nil {
 			return ScValue{}, err
 		}
+		if present != 0 && present != 1 {
+			return ScValue{}, fmt.Errorf("%w: invalid optional map discriminant %d", ErrXDR, present)
+		}
 		if present == 0 {
 			return v, nil
 		}
@@ -339,11 +360,11 @@ func readScVal(r *xdrReader) (ScValue, error) {
 		}
 		v.Map = make([]ScMapEntry, 0, n)
 		for i := uint32(0); i < n; i++ {
-			k, err := readScVal(r)
+			k, err := readScValDepth(r, depth+1)
 			if err != nil {
 				return ScValue{}, err
 			}
-			val, err := readScVal(r)
+			val, err := readScValDepth(r, depth+1)
 			if err != nil {
 				return ScValue{}, err
 			}
@@ -372,8 +393,12 @@ func readScAddress(r *xdrReader) (string, error) {
 	}
 	switch kind {
 	case scAddressAccount:
-		if _, err := r.readInt32(); err != nil { // PublicKey type
+		keyType, err := r.readInt32()
+		if err != nil {
 			return "", err
+		}
+		if keyType != scoAccount {
+			return "", fmt.Errorf("%w: unsupported public key type %d", ErrScValue, keyType)
 		}
 		raw, err := r.readRaw(32)
 		if err != nil {

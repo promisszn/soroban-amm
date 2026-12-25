@@ -128,8 +128,12 @@ def create_pool(
     fee_tier: int,
     governance_wasm_hash: bytes | None = None,
 ) -> tuple[str, str | None]:
-    # Validate client-side so an out-of-range tier fails before any network call.
+    # Validate client-side so an out-of-range tier or invalid wasm hash fails before any network call.
     validate_fee_tier(fee_tier)
+    if governance_wasm_hash is not None and len(governance_wasm_hash) != 32:
+        raise ValueError(
+            f"governance_wasm_hash must be 32 bytes, got {len(governance_wasm_hash)}"
+        )
     result = submit_contract_call(
         client,
         source_kp,
@@ -138,7 +142,7 @@ def create_pool(
         scval.to_address(token_a),
         scval.to_address(token_b),
         scval.to_int128(fee_tier),
-        scval.to_vec([scval.to_bytes(governance_wasm_hash)]) if governance_wasm_hash is not None else scval.to_void(),
+        scval.to_bytes(governance_wasm_hash) if governance_wasm_hash is not None else scval.to_void(),
     )
 
     pool_result, governance_result = result

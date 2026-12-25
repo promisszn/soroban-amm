@@ -38,7 +38,6 @@ ABI_TO_XDR: dict[str, set[SCValType]] = {
     "bool": {SCValType.SCV_BOOL},
     "Symbol": {SCValType.SCV_SYMBOL},
     "String": {SCValType.SCV_STRING},
-    "Option": {SCValType.SCV_VOID, SCValType.SCV_VEC},
     "Vec": {SCValType.SCV_VEC},
     "Void": {SCValType.SCV_VOID},
     # Unit-variant enums are encoded as a one-element vector holding the variant symbol.
@@ -48,7 +47,14 @@ ABI_TO_XDR: dict[str, set[SCValType]] = {
 
 
 def xdr_types_for(abi_type: str) -> set[SCValType] | None:
-    """Allowed XDR types for an ABI type name; generics like ``Option<BytesN<32>>`` use their head."""
+    """Allowed XDR types for an ABI type name.
+
+    ``Option<T>`` encodes as ``SCV_VOID`` (None) or the unwrapped XDR type of ``T`` (Some);
+    other generics like ``BytesN<32>`` use their head type.
+    """
+    if abi_type.startswith("Option<") and abi_type.endswith(">"):
+        inner_types = xdr_types_for(abi_type[len("Option<") : -1])
+        return None if inner_types is None else {SCValType.SCV_VOID} | inner_types
     return ABI_TO_XDR.get(abi_type.split("<", 1)[0])
 
 
@@ -152,25 +158,21 @@ def test_factory_create_pool_has_five_parameters_in_abi_order(recorder: _Recorde
     assert_matches_abi(abi, method, args)
 
 
-def test_factory_create_pool_governance_wasm_hash_some_is_vec(recorder: _Recorder) -> None:
-    """Some(governance_wasm_hash) must encode as SCV_VEC([SCV_BYTES]), not bare SCV_BYTES."""
+def test_factory_create_pool_governance_wasm_hash_some_is_bytes(recorder: _Recorder) -> None:
+    """Some(governance_wasm_hash) must encode as bare SCV_BYTES of length 32, not SCV_VEC."""
+    abi = load_abi()
     hash_bytes = b"\xaa" * 32
-    _, args = capture(
+    method, args = capture(
         recorder, factory_client.create_pool, stub(), SOURCE, ADDR, ADDR, ADDR, 2, hash_bytes
     )
     gov_arg = args[4]
-    assert gov_arg.type == SCValType.SCV_VEC, (
-        f"governance_wasm_hash Some branch: expected SCV_VEC, got {gov_arg.type.name}"
+    assert gov_arg.type == SCValType.SCV_BYTES, (
+        f"governance_wasm_hash Some branch: expected SCV_BYTES, got {gov_arg.type.name}"
     )
-    elements = gov_arg.vec.sc_vec
-    assert len(elements) == 1, f"expected one-element vec, got {len(elements)} elements"
-    inner = elements[0]
-    assert inner.type == SCValType.SCV_BYTES, (
-        f"inner element: expected SCV_BYTES, got {inner.type.name}"
+    assert len(gov_arg.bytes.sc_bytes) == 32, (
+        f"governance_wasm_hash bytes length: expected 32, got {len(gov_arg.bytes.sc_bytes)}"
     )
-    assert len(inner.bytes.sc_bytes) == 32, (
-        f"inner bytes length: expected 32, got {len(inner.bytes.sc_bytes)}"
-    )
+    assert_matches_abi(abi, method, args)
 
 
 def test_factory_create_pool_governance_wasm_hash_none_is_void(recorder: _Recorder) -> None:

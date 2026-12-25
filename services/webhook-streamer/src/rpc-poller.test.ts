@@ -768,3 +768,77 @@ test("a getEvents result missing its events array is read as empty", async () =>
   assert.deepEqual(await poller.poll(), []);
   assert.equal(poller.lastError, undefined);
 });
+
+test("a hung request times out, then the next clean poll recovers", async () => {
+  let hang = true;
+  let signal: AbortSignal | null | undefined;
+  const healthy = stubFetch([], () => ({ events: [] }));
+  const poller = new RpcPoller({
+    rpcUrl: "https://rpc.example",
+    contractIds: ["C1"],
+    requestTimeoutMs: 25,
+    logger: silentLogger(),
+    fetchFn: (url, init) => {
+      if (!hang) return healthy(url, init);
+      signal = init?.signal;
+      return new Promise(() => {});
+    },
+  });
+
+  await poller.poll();
+  assert.equal(signal?.aborted, true);
+  assert.ok(poller.lastError instanceof RawRpcError);
+  assert.match(poller.lastError.message, /timed out after 25ms/);
+
+  hang = false;
+  await poller.poll();
+  assert.equal(poller.health().lastError, null);
+});
+
+test("a stalled response body is covered by the timeout", async () => {
+  const poller = new RpcPoller({
+    rpcUrl: "https://rpc.example",
+    contractIds: ["C1"],
+    requestTimeoutMs: 25,
+    logger: silentLogger(),
+    fetchFn: async () => ({ ok: true, status: 200, json: () => new Promise(() => {}) }) as unknown as Response,
+  });
+  await poller.poll();
+  assert.match(poller.lastError?.message ?? "", /timed out/);
+});
+
+test("lastError survives a sweep where only some contracts succeed", async () => {
+  let calls = 0;
+  const healthy = stubFetch([], () => ({ events: [] }));
+  const poller = new RpcPoller({
+    rpcUrl: "https://rpc.example",
+    contractIds: ["C1", "C2"],
+    logger: silentLogger(),
+    fetchFn: async (url, init) => {
+      calls += 1;
+      if (calls === 1) throw new Error("C1 is down");
+      return healthy(url, init);
+    },
+  });
+  await poller.poll();
+  assert.equal(poller.health().lastError, "C1 is down");
+  await poller.poll();
+  assert.equal(poller.health().lastError, null);
+});
+
+test("invalid requestTimeoutMs and START_LEDGER fail at construction", () => {
+  const options = { rpcUrl: "https://rpc.example", contractIds: ["C1"], logger: silentLogger() };
+  for (const requestTimeoutMs of [0, -1, Number.NaN, Infinity]) {
+    assert.throws(() => new RpcPoller({ ...options, requestTimeoutMs }), RangeError);
+  }
+  const saved = process.env["START_LEDGER"];
+  try {
+    for (const value of ["abc", "-5", "1.5", "10abc"]) {
+      process.env["START_LEDGER"] = value;
+      assert.throws(() => new RpcPoller(options), /START_LEDGER must be a non-negative integer/, value);
+    }
+  } finally {
+    if (saved === undefined) delete process.env["START_LEDGER"];
+    else process.env["START_LEDGER"] = saved;
+  }
+});

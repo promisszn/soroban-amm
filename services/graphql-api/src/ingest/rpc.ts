@@ -181,8 +181,9 @@ export class RpcIngester {
    * Get lag in ledgers compared to the latest ledger on the network.
    */
   getLagLedgers(): number {
-    const maxLedger = Math.max(...Array.from(this.contractLedgers.values()), this.opts.startLedger);
-    return Math.max(0, this.lastSeenLedger - maxLedger);
+    if (this.contractLedgers.size === 0 || this.lastSeenLedger === 0) return 0;
+    const minLedger = Math.min(...Array.from(this.contractLedgers.values()));
+    return Math.max(0, this.lastSeenLedger - minLedger);
   }
 
   /**
@@ -230,8 +231,8 @@ export class RpcIngester {
     if (!this.store || this.restoredContracts.has(contractId)) {
       return;
     }
-    this.restoredContracts.add(contractId);
     const persisted = await this.store.getCursor(contractId);
+    this.restoredContracts.add(contractId);
     if (persisted) {
       this.contractLedgers.set(contractId, persisted.ledger);
     }
@@ -342,6 +343,10 @@ export class RpcIngester {
       if (raw.pagingToken) {
         this.contractCursors.set(contractId, raw.pagingToken);
       }
+    }
+    // Quiet-contract heartbeat: advance to chain head when page is not full.
+    if (result.events.length < 100) {
+      this.contractLedgers.set(contractId, result.latestLedger);
     }
   }
 
