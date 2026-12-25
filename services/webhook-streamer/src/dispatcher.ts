@@ -459,8 +459,12 @@ export class WebhookDispatcher {
         headers,
         body,
         signal: controller.signal,
+        redirect: "manual",
       });
 
+      // Discard the body so the socket is released. node-fetch bodies are Node
+      // streams, which have no `cancel()`.
+      res.body?.resume();
       if (res.ok) {
         return {
           attempt,

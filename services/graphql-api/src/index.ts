@@ -27,6 +27,22 @@ function jsonEnv<T>(name: string, fallback: T): T {
   }
 }
 
+/**
+ * Reads an optional integer environment variable. The whole value must be an
+ * integer in range, so typos like `10abc` fail at startup instead of being
+ * truncated or turning into NaN.
+ */
+function intEnv(name: string, min: number, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  const value = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    const range = max === Number.MAX_SAFE_INTEGER ? `>= ${min}` : `between ${min} and ${max}`;
+    throw new Error(`${name} must be an integer ${range}, got "${raw}"`);
+  }
+  return value;
+}
+
 function readPoolConfigs(): Record<string, PoolConfig> {
   const configs = jsonEnv<Record<string, PoolConfig>>("POOL_CONFIG_JSON", {});
   const tokenPrices = jsonEnv<Record<string, number>>("TOKEN_PRICES", {});
@@ -40,7 +56,10 @@ function createStore(): AnalyticsStore {
     : new SqliteStore(process.env.DATABASE_PATH);
 }
 
-export async function startServer(port = 4000) {
+export async function startServer(port = intEnv("PORT", 0, 65_535) ?? 4000) {
+  // Validated before anything is opened, so a bad value leaves nothing behind.
+  const pollIntervalMs = intEnv("POLL_INTERVAL_MS", 1);
+  const startLedger = intEnv("START_LEDGER", 0);
   const store = createStore();
   const poolConfigs = readPoolConfigs();
   const indexer = new PoolIndexer(systemClock, poolConfigs);
@@ -50,8 +69,6 @@ export async function startServer(port = 4000) {
 
   const rpcUrl = process.env.SOROBAN_RPC_URL;
   const contractIds = (process.env.CONTRACT_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
-  const pollIntervalMs = process.env.POLL_INTERVAL_MS ? Number.parseInt(process.env.POLL_INTERVAL_MS, 10) : undefined;
-  const startLedger = process.env.START_LEDGER ? Number.parseInt(process.env.START_LEDGER, 10) : undefined;
   let ingester: RpcIngester | undefined;
 
   const persistUpdate = async (event: PoolEvent): Promise<void> => {

@@ -87,11 +87,16 @@ friendbot_url="$(jq -r '.result.friendbotUrl // empty' <<<"$network_info")"
 pass "network: $(jq -r '.result.passphrase' <<<"$network_info") (protocol $(jq -r '.result.protocolVersion' <<<"$network_info"))"
 
 # ── 2. Source account exists ───────────────────────────────────────────────
-address="$(stellar keys address "$SOURCE_ACCOUNT" 2>&1)" \
-  || infra_fail "identity '$SOURCE_ACCOUNT' is not configured: $address"
-
 account_body="$(mktemp)"
-trap 'rm -f "$account_body"' EXIT
+keys_err="$(mktemp)"
+trap 'rm -f "$account_body" "$keys_err"' EXIT
+
+# Keep stderr out of the address: the CLI prints warnings there even when the
+# command succeeds.
+address="$(stellar keys address "$SOURCE_ACCOUNT" 2>"$keys_err")" \
+  || infra_fail "identity '$SOURCE_ACCOUNT' is not configured: $(cat "$keys_err")"
+[[ "$address" =~ ^G[A-Z2-7]{55}$ ]] \
+  || infra_fail "stellar keys address returned something other than an account address for '$SOURCE_ACCOUNT': $address"
 
 fetch_account() {
   curl -sS --max-time 30 --retry 3 --retry-all-errors -o "$account_body" \

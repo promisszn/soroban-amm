@@ -61,6 +61,12 @@ pub enum RouterError {
     PoolCallFailed = 13,
     /// The path contains more than [`MAX_PATH_LEN`] tokens.
     PathTooLong = 14,
+    /// The path traverses the same unordered token pair (pool) more than once.
+    ///
+    /// Quotes walk each hop against live reserves without simulating the
+    /// intermediate reserve updates of earlier hops, so a path that revisits a
+    /// pool would quote against stale reserves and diverge from execution.
+    DuplicatePool = 15,
 }
 
 #[contracttype]
@@ -517,6 +523,11 @@ impl Router {
     /// A repeated adjacent token resolves to a pool that cannot exist, which
     /// previously surfaced as a confusing factory panic; it is rejected here
     /// with a named message instead.
+    ///
+    /// A path that revisits the same unordered token pair (pool) is also
+    /// rejected: quotes query each hop against live reserves without simulating
+    /// intermediate reserve updates, so a second visit to a pool would quote
+    /// against stale reserves and diverge from execution.
     fn require_valid_path(path: &Vec<Address>) -> Result<(), RouterError> {
         if path.len() > MAX_PATH_LEN {
             return Err(RouterError::PathTooLong);
@@ -528,6 +539,18 @@ impl Router {
         for i in 0..hops {
             if path.get(i).unwrap() == path.get(i + 1).unwrap() {
                 return Err(RouterError::DuplicateAdjacentToken);
+            }
+        }
+        // At most MAX_PATH_LEN - 1 == 7 hops, so at most 21 pair comparisons.
+        for i in 0..hops {
+            let a = path.get(i).unwrap();
+            let b = path.get(i + 1).unwrap();
+            for j in (i + 1)..hops {
+                let c = path.get(j).unwrap();
+                let d = path.get(j + 1).unwrap();
+                if (a == c && b == d) || (a == d && b == c) {
+                    return Err(RouterError::DuplicatePool);
+                }
             }
         }
         Ok(())
@@ -1088,6 +1111,135 @@ mod tests {
         let path = soroban_sdk::vec![&s.env, s.token1.clone(), s.token1.clone()];
         let result = router.try_get_amount_in_path(&path, &10_000);
         assert_eq!(result, Err(Ok(RouterError::DuplicateAdjacentToken)));
+    }
+
+    // -- #1641: reject paths that revisit the same pool -----------------------
+
+    fn assert_pool_reuse_rejected(s: &ThreeHop, path: &Vec<Address>) {
+        let router = RouterClient::new(&s.env, &s.router);
+
+        assert_eq!(
+            router.try_swap_exact_in(&s.trader, path, &10_000, &0, &u64::MAX),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert_eq!(
+            router.try_swap_exact_out(&s.trader, path, &1_000, &i128::MAX, &u64::MAX),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert_eq!(
+            router.try_get_amount_out_path(path, &10_000),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert_eq!(
+            router.try_get_amounts_out_path(path, &10_000),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert_eq!(
+            router.try_get_amount_in_path(path, &1_000),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert_eq!(
+            router.try_get_amounts_in_path(path, &1_000),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert_eq!(
+            router.try_get_pools_for_path(path),
+            Err(Ok(RouterError::DuplicatePool))
+        );
+        assert!(!router.is_path_routable(path));
+    }
+
+    #[test]
+    fn test_pool_reuse_aba_is_rejected() {
+        let s = setup_three_hop();
+        let path = soroban_sdk::vec![&s.env, s.token1.clone(), s.token2.clone(), s.token1.clone()];
+        assert_pool_reuse_rejected(&s, &path);
+    }
+
+    #[test]
+    fn test_pool_reuse_abcab_is_rejected() {
+        let s = setup_three_hop();
+        let path = soroban_sdk::vec![
+            &s.env,
+            s.token1.clone(),
+            s.token2.clone(),
+            s.token3.clone(),
+            s.token1.clone(),
+            s.token2.clone()
+        ];
+        assert_pool_reuse_rejected(&s, &path);
+    }
+
+    #[test]
+    fn test_pool_reuse_in_reverse_direction_is_rejected() {
+        let s = setup_three_hop();
+        // Hop 0 is token1 -> token2, hop 2 is token2 -> token1: same pool.
+        let path = soroban_sdk::vec![
+            &s.env,
+            s.token1.clone(),
+            s.token2.clone(),
+            s.token3.clone(),
+            s.token2.clone(),
+            s.token1.clone()
+        ];
+        assert_pool_reuse_rejected(&s, &path);
+    }
+
+    #[test]
+    fn test_triangular_distinct_pool_cycle_still_quotes_and_executes() {
+        let s = setup_three_hop();
+        // Add the closing token3 <-> token1 pool so [A, B, C, A] is a real
+        // triangular route over three distinct pools.
+        let factory = FactoryClient::new(&s.env, &s.factory);
+        factory.create_pool(&s.admin, &s.token3, &s.token1, &2_i128, &None);
+        let pool3 = factory.get_pool(&s.token3, &s.token1).unwrap();
+        let lp = Address::generate(&s.env);
+        for t in [&s.token1, &s.token3] {
+            StellarAssetClient::new(&s.env, t).mint(&lp, &10_000_000_i128);
+        }
+        amm::AmmPoolClient::new(&s.env, &pool3).add_liquidity(
+            &lp,
+            &1_000_000,
+            &1_000_000,
+            &0,
+            &u64::MAX,
+        );
+
+        let router = RouterClient::new(&s.env, &s.router);
+        let path = soroban_sdk::vec![
+            &s.env,
+            s.token1.clone(),
+            s.token2.clone(),
+            s.token3.clone(),
+            s.token1.clone()
+        ];
+
+        assert!(router.is_path_routable(&path));
+        assert_eq!(router.get_pools_for_path(&path).len(), 3);
+
+        let amount_in = 10_000_i128;
+        let quoted_out = router.get_amount_out_path(&path, &amount_in);
+        assert!(quoted_out > 0);
+        let amounts = router.get_amounts_out_path(&path, &amount_in);
+        assert_eq!(amounts.len(), 4);
+        assert_eq!(amounts.last().unwrap(), quoted_out);
+
+        let quoted_in = router.get_amount_in_path(&path, &quoted_out);
+        assert!(quoted_in > 0 && quoted_in <= amount_in);
+        assert_eq!(router.get_amounts_in_path(&path, &quoted_out).len(), 4);
+
+        let token_in = TokenClient::new(&s.env, &s.token1);
+        let in_before = token_in.balance(&s.trader);
+        let out = router.swap_exact_in(&s.trader, &path, &amount_in, &quoted_out, &u64::MAX);
+        assert_eq!(out, quoted_out);
+        // The route ends in the token it started from.
+        assert_eq!(token_in.balance(&s.trader), in_before - amount_in + out);
+
+        // Exact-out on the same triangular route matches its quote too.
+        let amount_out = 1_000_i128;
+        let required_in = router.get_amount_in_path(&path, &amount_out);
+        let spent = router.swap_exact_out(&s.trader, &path, &amount_out, &required_in, &u64::MAX);
+        assert_eq!(spent, required_in);
     }
 
     #[test]

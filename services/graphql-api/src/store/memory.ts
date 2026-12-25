@@ -57,24 +57,24 @@ export class MemoryStore implements AnalyticsStore {
     to: Seconds,
     limit = 1000,
   ): Promise<PoolEvent[]> {
+    if (limit <= 0) return [];
     return this.events
-      .filter(
-        (e) =>
-          e.poolId === poolId &&
-          e.timestamp >= from &&
-          e.timestamp <= to,
-      )
-      .slice(-limit);
+      .filter((e) => e.poolId === poolId && e.timestamp >= from && e.timestamp <= to)
+      .sort((a, b) => a.timestamp - b.timestamp || a.ledger - b.ledger || a.eventIndex - b.eventIndex)
+      .slice(0, limit);
   }
 
   async getRecentEvents(limit: number): Promise<PoolEvent[]> {
-    return this.events.slice(-limit).reverse();
+    if (limit <= 0) return [];
+    return [...this.events]
+      .sort((a, b) => b.timestamp - a.timestamp || b.ledger - a.ledger || b.eventIndex - a.eventIndex)
+      .slice(0, limit);
   }
 
   async getEventsSince(from: Seconds): Promise<PoolEvent[]> {
     return this.events
       .filter((event) => event.timestamp >= from)
-      .sort((a, b) => a.timestamp - b.timestamp || a.eventIndex - b.eventIndex);
+      .sort((a, b) => a.timestamp - b.timestamp || a.ledger - b.ledger || a.eventIndex - b.eventIndex);
   }
 
   async upsertPoolStats(stats: PoolStats): Promise<void> {
@@ -104,12 +104,9 @@ export class MemoryStore implements AnalyticsStore {
     from: Seconds,
     to: Seconds,
   ): Promise<PricePoint[]> {
-    return this.priceHistory.filter(
-      (p) =>
-        p.poolId === poolId &&
-        p.timestamp >= from &&
-        p.timestamp <= to,
-    );
+    return this.priceHistory
+      .filter((p) => p.poolId === poolId && p.timestamp >= from && p.timestamp <= to)
+      .sort((a, b) => a.timestamp - b.timestamp);
   }
 
   async setAlertConfig(config: AlertConfig): Promise<AlertConfig> {
@@ -138,10 +135,14 @@ export class MemoryStore implements AnalyticsStore {
   }
 
   async getFiredAlerts(poolId?: string, limit = 100): Promise<HealthAlert[]> {
+    if (limit <= 0) return [];
     const all = poolId
       ? this.firedAlerts.filter((a) => a.poolId === poolId)
       : this.firedAlerts;
-    return all.slice(-limit).reverse();
+    // Sort a copy: `firedAlerts` must stay in insertion order for the size cap
+    // above. Reversing first keeps the newest insert ahead on equal `firedAt`,
+    // matching SqliteStore's `id DESC` tie-break.
+    return [...all].reverse().sort((a, b) => b.firedAt - a.firedAt).slice(0, limit);
   }
 
   async getCursor(contractId: string): Promise<IngestionCursor | null> {

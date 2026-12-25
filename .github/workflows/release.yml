@@ -105,7 +105,7 @@ jobs:
         run: make check-test-modules
 
       - name: Install Stellar CLI
-        uses: stellar/stellar-cli@v30.0.1
+        uses: stellar/stellar-cli@v30.1.0
 
       - name: ABI check
         run: bash scripts/check_abi.sh
@@ -283,12 +283,14 @@ jobs:
 
       - name: Summarize dry run
         if: env.DRY_RUN == 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           {
             echo "## Release dry run passed"
             echo
             echo "Tag: \`$RELEASE_TAG\`  "
             echo "Commit: \`$RELEASE_COMMIT\`  "
-            echo "Artifacts: see the `release-dry-run-$RELEASE_TAG` workflow artifact."
+            echo "Artifacts: see the \`release-dry-run-$RELEASE_TAG\` workflow artifact."
             echo "A draft release was created and smoke tested; it remains unpublished."
           } >> "$GITHUB_STEP_SUMMARY"

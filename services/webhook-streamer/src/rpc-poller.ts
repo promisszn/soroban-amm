@@ -21,6 +21,8 @@ export interface RpcPollerOptions {
   onError?: (err: Error) => void;
   /** Interval between poll ticks, in ms. Defaults to 5000. */
   pollIntervalMs?: number;
+  /** Longest one RPC request may take, body included. Default 10 000 ms. */
+  requestTimeoutMs?: number;
   /**
    * Contract kind per contract ID (see `parseContractKinds`). Event fields are
    * only named for contracts listed here; others get the generic shape.
@@ -114,6 +116,17 @@ export class RawRpcError extends Error {
   }
 }
 
+/** `START_LEDGER`, or 1 when unset. Throws rather than sending RPC a NaN ledger. */
+function startLedgerFromEnv(): number {
+  const raw = process.env["START_LEDGER"]?.trim();
+  if (!raw) return 1;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value)) {
+    throw new Error(`START_LEDGER must be a non-negative integer, got "${raw}"`);
+  }
+  return Math.max(1, value);
+}
+
 /**
  * Polls Stellar RPC's `getEvents` method for Soroban contract events.
  *
@@ -134,6 +147,7 @@ export class RpcPoller {
   private readonly onError?: (err: Error) => void;
   private readonly onEvent?: (event: PoolEvent) => void | Promise<void>;
   private readonly pollIntervalMs: number;
+  private readonly requestTimeoutMs: number;
   private readonly contractKinds: Record<string, string>;
   private readonly cursors: Map<string, string> = new Map();
   /** Ledger of the last event ingested per contract. */
@@ -151,6 +165,7 @@ export class RpcPoller {
   private ticks = 0;
   private eventsEmitted = 0;
   private lastErrorValue: Error | undefined;
+  private errorCount = 0;
 
   constructor(
     options: RpcPollerOptions,
@@ -164,6 +179,10 @@ export class RpcPoller {
     this.onEvent = onEvent;
     this.contractKinds = options.contractKinds ?? {};
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    if (!Number.isFinite(this.requestTimeoutMs) || this.requestTimeoutMs <= 0) {
+      throw new RangeError(`requestTimeoutMs must be a positive number, got ${this.requestTimeoutMs}`);
+    }
     this.store = options.store ?? new MemoryStateStore();
     const saved = this.store.loadCursors();
     for (const contractId of this.contractIds) {
@@ -181,7 +200,7 @@ export class RpcPoller {
           "Set START_LEDGER to a recent ledger to start where you intend."
       );
     }
-    this.startLedger = Math.max(1, Number(process.env["START_LEDGER"] ?? 1));
+    this.startLedger = startLedgerFromEnv();
   }
 
   /** The most recent error the poller surfaced, if any. */
@@ -290,6 +309,7 @@ export class RpcPoller {
    */
   private async sweep(dispatch?: (events: PoolEvent[]) => Promise<void>): Promise<PoolEvent[]> {
     const out: PoolEvent[] = [];
+    const errorsBefore = this.errorCount;
     for (const contractId of this.contractIds) {
       // After stop(), skip the contracts not yet reached; their cursors are untouched.
       if (dispatch && !this.running) break;
@@ -310,6 +330,9 @@ export class RpcPoller {
       }
       out.push(...page.events);
     }
+    // Only a full sweep without a single error proves the poller recovered.
+    const stoppedEarly = dispatch !== undefined && !this.running;
+    if (this.errorCount === errorsBefore && !stoppedEarly) this.lastErrorValue = undefined;
     return out;
   }
 
@@ -338,6 +361,7 @@ export class RpcPoller {
   private recordError(err: unknown, context: string): void {
     const e = err instanceof Error ? err : new Error(String(err));
     this.lastErrorValue = e;
+    this.errorCount += 1;
     this.logger.error(`[rpc-poller] ${context}: ${e.message}`);
     this.onError?.(e);
   }
@@ -458,15 +482,41 @@ export class RpcPoller {
     return undefined;
   }
 
+  /**
+   * One JSON-RPC call, bounded by `requestTimeoutMs` including the body. The
+   * race settles even if the fetch implementation ignores the abort signal, so
+   * a hung endpoint cannot wedge the poll loop.
+   */
   private async call<T>(
     method: string,
     params: Record<string, unknown>
+  ): Promise<T> {
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new RawRpcError(`RPC ${method} timed out after ${this.requestTimeoutMs}ms`));
+        controller.abort();
+      }, this.requestTimeoutMs);
+    });
+    try {
+      return await Promise.race([this.request<T>(method, params, controller.signal), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async request<T>(
+    method: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal
   ): Promise<T> {
     const id = ++this.requestId;
     const resp = await this.fetchFn(this.rpcUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      signal,
     });
     if (!resp.ok) {
       throw new RawRpcError(

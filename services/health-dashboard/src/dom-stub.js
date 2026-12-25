@@ -53,7 +53,22 @@ export class FakeDocument {
     this.elements.set(id, element);
     return element;
   }
-  getElementById(id) { return this.elements.get(id) || null; }
+  /** Registered elements first, then anything rendered inside one of them. */
+  getElementById(id) {
+    const search = (el) => {
+      for (const child of el.children) {
+        const found = child.id === id ? child : search(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    if (this.elements.has(id)) return this.elements.get(id);
+    for (const el of this.elements.values()) {
+      const found = search(el);
+      if (found) return found;
+    }
+    return null;
+  }
   createElement(tag) { return new FakeElement(tag); }
   querySelector() { return new FakeElement("div"); }
 }
