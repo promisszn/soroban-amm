@@ -989,7 +989,7 @@ impl AmmPool {
 
         let now = env.ledger().timestamp();
 
-        if now < triggered_at + cooldown {
+        if now < triggered_at.saturating_add(cooldown) {
             return Ok(false);
         }
 
@@ -1051,49 +1051,73 @@ impl AmmPool {
             .get(&DataKey::CircuitBreakerLastSeqno)
             .unwrap_or(0);
 
-        // High precision price: (reserve_b << 64) / reserve_a
-        let current_price = ((reserve_b as u128) << 64) / (reserve_a as u128);
-
-        let baseline_price: u128 = if last_seqno != current_seqno {
+        let (base_a, base_b): (i128, i128) = if last_seqno != current_seqno {
             env.storage()
                 .instance()
-                .set(&DataKey::CircuitBreakerLastPrice, &(current_price as i128));
-
+                .set(&DataKey::CircuitBreakerLastPrice, &(reserve_a, reserve_b));
             env.storage()
                 .instance()
                 .set(&DataKey::CircuitBreakerLastSeqno, &current_seqno);
-
-            current_price
+            (reserve_a, reserve_b)
         } else {
-            let stored: i128 = env
+            match env
                 .storage()
                 .instance()
-                .get(&DataKey::CircuitBreakerLastPrice)
-                .unwrap_or(0);
-            if stored > 0 {
-                stored as u128
-            } else {
-                0
+                .get::<_, soroban_sdk::Val>(&DataKey::CircuitBreakerLastPrice)
+            {
+                Some(raw) => match <(i128, i128) as soroban_sdk::TryFromVal<
+                    Env,
+                    soroban_sdk::Val,
+                >>::try_from_val(env, &raw)
+                {
+                    Ok((ba, bb)) if ba > 0 && bb > 0 => (ba, bb),
+                    _ => return Ok(false),
+                },
+                None => return Ok(false),
             }
         };
 
-        if baseline_price == 0 {
-            return Ok(false);
-        }
-
-        let post_price = ((post_reserve_b as u128) << 64) / (post_reserve_a as u128);
-
-        let deviation_bps = if post_price >= baseline_price {
-            ((post_price - baseline_price) * 10_000 / baseline_price) as i128
+        let lhs =
+            U256::from_u128(env, post_reserve_b as u128).mul(&U256::from_u128(env, base_a as u128));
+        let rhs =
+            U256::from_u128(env, base_b as u128).mul(&U256::from_u128(env, post_reserve_a as u128));
+        let diff = if lhs >= rhs {
+            lhs.sub(&rhs)
         } else {
-            ((baseline_price - post_price) * 10_000 / baseline_price) as i128
+            rhs.sub(&lhs)
         };
+
+        let ten_k = U256::from_u32(env, 10_000);
+        let q = diff.div(&rhs);
+        let rem = diff.rem_euclid(&rhs);
+        let high_cap = U256::from_u32(env, 1).shl(240);
+        let frac_bps = if rhs >= high_cap {
+            rem.shr(16).mul(&ten_k).div(&rhs.shr(16))
+        } else {
+            rem.mul(&ten_k).div(&rhs)
+        };
+        let clamp_i128 = |v: U256| -> i128 {
+            match v.to_u128() {
+                Some(n) if n <= i128::MAX as u128 => n as i128,
+                _ => i128::MAX,
+            }
+        };
+        let deviation_bps = clamp_i128(q.mul(&ten_k).add(&frac_bps));
 
         if deviation_bps >= threshold_bps {
             let now = env.ledger().timestamp();
+            let price_before = clamp_i128(
+                U256::from_u128(env, base_b as u128)
+                    .shl(64)
+                    .div(&U256::from_u128(env, base_a as u128)),
+            );
+            let price_after = clamp_i128(
+                U256::from_u128(env, post_reserve_b as u128)
+                    .shl(64)
+                    .div(&U256::from_u128(env, post_reserve_a as u128)),
+            );
 
             env.storage().instance().set(&DataKey::Paused, &true);
-
             env.storage()
                 .instance()
                 .set(&DataKey::CircuitBreakerTriggeredAt, &now);
@@ -1101,12 +1125,7 @@ impl AmmPool {
             soroban_amm_sdk::emit_versioned_event!(
                 env,
                 (Symbol::new(env, "circuit_break"),),
-                (
-                    baseline_price as i128,
-                    post_price as i128,
-                    deviation_bps,
-                    threshold_bps
-                )
+                (price_before, price_after, deviation_bps, threshold_bps)
             );
 
             return Ok(true);
