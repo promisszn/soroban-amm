@@ -279,3 +279,103 @@ fn test_unlock_requires_auth() {
     assert_requires_auth(&f.env, &f.contract_addr, &locker, &invoke);
     assert_eq!(f.client.locked_balance(&holder), 35_i128);
 }
+
+#[test]
+fn test_transfer_requires_from_auth() {
+    let f = setup_fixture();
+    let from = Address::generate(&f.env);
+    let to = Address::generate(&f.env);
+    f.client.mint(&from, &100_i128);
+
+    let invoke = MockAuthInvoke {
+        contract: &f.contract_addr,
+        fn_name: "transfer",
+        args: (from.clone(), to.clone(), 40_i128).into_val(&f.env),
+        sub_invokes: &[],
+    };
+
+    f.env.set_auths(&[]);
+    assert_auth_err(&f.env, &invoke, "no authorizations");
+    assert_eq!(f.client.balance(&from), 100_i128);
+    assert_eq!(f.client.balance(&to), 0_i128);
+
+    // Recipient-only auth must also fail without changing balances.
+    f.env.mock_auths(&[MockAuth {
+        address: &to,
+        invoke: &invoke,
+    }]);
+    assert_auth_err(&f.env, &invoke, "recipient-only authorization");
+    assert_eq!(f.client.balance(&from), 100_i128);
+    assert_eq!(f.client.balance(&to), 0_i128);
+
+    assert_requires_auth(&f.env, &f.contract_addr, &from, &invoke);
+    assert_eq!(f.client.balance(&from), 60_i128);
+    assert_eq!(f.client.balance(&to), 40_i128);
+}
+
+#[test]
+fn test_transfer_from_requires_spender_auth() {
+    let f = setup_fixture();
+    let from = Address::generate(&f.env);
+    let spender = Address::generate(&f.env);
+    let to = Address::generate(&f.env);
+    f.client.mint(&from, &100_i128);
+    f.client.approve(&from, &spender, &50_i128, &1000_u32);
+
+    let invoke = MockAuthInvoke {
+        contract: &f.contract_addr,
+        fn_name: "transfer_from",
+        args: (spender.clone(), from.clone(), to.clone(), 30_i128).into_val(&f.env),
+        sub_invokes: &[],
+    };
+
+    f.env.set_auths(&[]);
+    assert_auth_err(&f.env, &invoke, "no authorizations");
+    assert_eq!(f.client.balance(&from), 100_i128);
+    assert_eq!(f.client.balance(&to), 0_i128);
+    assert_eq!(f.client.allowance(&from, &spender).amount, 50_i128);
+
+    // Owner-only auth must also fail without changing balances or allowance.
+    f.env.mock_auths(&[MockAuth {
+        address: &from,
+        invoke: &invoke,
+    }]);
+    assert_auth_err(&f.env, &invoke, "owner-only authorization");
+    assert_eq!(f.client.balance(&from), 100_i128);
+    assert_eq!(f.client.balance(&to), 0_i128);
+    assert_eq!(f.client.allowance(&from, &spender).amount, 50_i128);
+
+    assert_requires_auth(&f.env, &f.contract_addr, &spender, &invoke);
+    assert_eq!(f.client.balance(&from), 70_i128);
+    assert_eq!(f.client.balance(&to), 30_i128);
+    assert_eq!(f.client.allowance(&from, &spender).amount, 20_i128);
+}
+
+#[test]
+fn test_approve_requires_from_auth() {
+    let f = setup_fixture();
+    let from = Address::generate(&f.env);
+    let spender = Address::generate(&f.env);
+
+    let invoke = MockAuthInvoke {
+        contract: &f.contract_addr,
+        fn_name: "approve",
+        args: (from.clone(), spender.clone(), 75_i128, 1000_u32).into_val(&f.env),
+        sub_invokes: &[],
+    };
+
+    f.env.set_auths(&[]);
+    assert_auth_err(&f.env, &invoke, "no authorizations");
+    assert_eq!(f.client.allowance(&from, &spender).amount, 0_i128);
+
+    // Spender-only auth must also fail without changing allowance.
+    f.env.mock_auths(&[MockAuth {
+        address: &spender,
+        invoke: &invoke,
+    }]);
+    assert_auth_err(&f.env, &invoke, "spender-only authorization");
+    assert_eq!(f.client.allowance(&from, &spender).amount, 0_i128);
+
+    assert_requires_auth(&f.env, &f.contract_addr, &from, &invoke);
+    assert_eq!(f.client.allowance(&from, &spender).amount, 75_i128);
+}
